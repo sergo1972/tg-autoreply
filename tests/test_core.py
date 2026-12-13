@@ -418,8 +418,17 @@ async def t_again():
     print("L ok (/again)")
 
 
+def t_html():
+    from tg_autoreply.core import to_html
+    h = to_html("Скам <b>: a & b\nЕсли это ошибка, сними пометку:\n/unscam 8259002675\n/again 777 \n/status")
+    assert "<pre>/unscam 8259002675</pre>" in h and "<pre>/again 777</pre>" in h, h
+    assert "&lt;b&gt;: a &amp; b" in h and "\n/status" in h and "<pre>/status" not in h, h
+    print("M ok (команды блоком кода)")
+
+
 async def main():
     t_rules_parity()
+    t_html()
     for t in (t_basic, t_newer_and_takeover, t_filters, t_fire_fail_and_retry, t_commands, t_tokens,
               t_limits, t_debounce, t_scam, t_edit_and_pause, t_again):
         await t()

@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -104,6 +105,19 @@ class _Pending:
     first: float = 0.0
     peer: Peer | None = None
     edited: bool = False
+
+
+COMMAND_LINE = re.compile(r"/[a-z]+ -?\d+(?: .*)?")
+
+
+def to_html(text: str) -> str:
+    """Текст для бота с parse_mode=HTML: строка-команда с номером чата — блоком кода,
+    в Telegram он копируется одним нажатием."""
+    out = []
+    for line in text.split("\n"):
+        esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        out.append(f"<pre>{esc.rstrip()}</pre>" if COMMAND_LINE.fullmatch(line.strip()) else esc)
+    return "\n".join(out)
 
 
 def who(p: Peer) -> str:
@@ -223,7 +237,8 @@ class Core:
         if reasons:
             lines.append("Признаки: " + "; ".join(reasons) + ".")
         lines.append("Не отвечаю и больше не передаю Claude сообщения из этого чата. "
-                     f"Если это ошибка — /unscam {chat}")
+                     "Если это ошибка, сними пометку:")
+        lines.append(f"/unscam {chat}")
         await self.bot.send_owner("\n".join(lines))
 
     # ---------- исходящие (Сергей пишет сам) ----------
@@ -445,7 +460,7 @@ class Core:
         if not text:
             return 400, {"ok": False, "error": "empty_text"}
         if t.get("k") == "r":
-            text = short(text, MAX_TEXT - 80) + f"\n\nДописать ответ: /again {int(t['c'])} что дописать"
+            text = short(text, MAX_TEXT - 80) + f"\n\nДописать ответ: скопируй, добавь, что сказать, и отправь\n/again {int(t['c'])} "
         ok = await self.bot.send_owner(short(text, MAX_TEXT))
         return (200, {"ok": True}) if ok else (502, {"ok": False, "error": "telegram"})
 
@@ -491,14 +506,14 @@ class Core:
             if cmd == "/ignore":
                 self.store.put(f"ignore:{arg}", 1)
                 self._cancel(int(arg))
-                return f"Чат {arg}: Claude туда больше не отвечает (вернуть — /unignore {arg})."
+                return f"Чат {arg}: Claude туда больше не отвечает. Вернуть:\n/unignore {arg}"
             self.store.delete(f"ignore:{arg}")
             self.store.delete(f"takeover:{arg}")
             return f"Чат {arg} снова обрабатывается: Claude отвечает там, даже если ты писал сам."
         if cmd == "/again":
             if not arg.lstrip("-").isdigit():
-                return ("Напиши так: /again <номер чата> что дописать. Например: "
-                        "/again 123456789 ответь про возраст и опыт.")
+                return ("Напиши так: /again <номер чата> что дописать. Например:\n"
+                        "/again 123456789 ответь про возраст и опыт")
             chat = int(arg)
             note = text.split(None, 2)[2].strip() if len(parts) > 2 else ""
             raw = self.store.get(f"peer:{chat}")

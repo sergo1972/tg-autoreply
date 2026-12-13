@@ -18,7 +18,7 @@ from aiohttp import web
 from telethon import TelegramClient, errors, events, functions, types
 
 from .creds import secret
-from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, short
+from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, short, to_html
 from .store import Store
 
 log = logging.getLogger("tg-autoreply")
@@ -149,7 +149,7 @@ class Bot:
 
     async def send_owner(self, text: str) -> bool:
         r = await self.call("sendMessage", {
-            "chat_id": self.owner_id, "text": short(text, 4000),
+            "chat_id": self.owner_id, "text": to_html(short(text, 3800)), "parse_mode": "HTML",
             "link_preview_options": {"is_disabled": True},
         })
         if not r.get("ok"):
