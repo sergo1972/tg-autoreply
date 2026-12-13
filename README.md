@@ -1,55 +1,98 @@
-# Автоответы в личке Telegram (сервер vps-riga)
+# tg-autoreply
 
-Незнакомый человек пишет Сергею в личку, сервис на сервере сразу видит сообщение,
-отсеивает скам и будит Claude. Claude отвечает от имени Сергея с пометкой
-«Автоответ (Сергей не на связи)», а Сергею пишет строки через бота @KIllerScamerRubot.
-Мак для этого не нужен.
+An always-on Telegram auto-responder for a job seeker's personal inbox.
+It reads private messages from strangers, filters recruitment scams with a weighted rule engine,
+and hands genuine messages to an AI agent ([Claude Code routines](https://code.claude.com/docs/en/routines)),
+which writes the reply. Every reply is clearly marked as automatic.
 
-## Как идёт сообщение
-1. Telethon на сервере (вход под аккаунтом Сергея) получает новое сообщение в личке.
-   Контакты, боты, служебные чаты Telegram и одиночные стикеры не трогает.
-2. Фильтр скама считает признаки (правила из случаев Вероники, Алевтины, Никиты, Карины, Валерии).
-   6 баллов и больше — скам: Claude не будится, Сергею строка в боте и команда /unscam.
-3. Сервис ждёт 20 секунд (люди пишут несколькими сообщениями) и будит задачу Claude
-   «Ответ в Telegram (сервер)». Каждое событие — отдельный тред в проекте «Поиск работы».
-4. Claude отвечает через `POST /reply` с токеном из события. Сервис сам ставит пометку,
-   не пропускает телефон и номер карты, держит лимиты (5 ответов в чат за сутки, 20 в час).
-5. Сергей ответил сам — Claude молчит в этом чате сутки. Первое сообщение Сергея
-   незнакомому (его отклик) паузу не ставит: на ответ HR отвечает Claude.
+Runs on a small Ubuntu VPS under systemd: no Docker, no database server, no desktop machine required.
 
-## Установка
-С мака, когда архив `tg-autoreply.tar.gz` лежит в «Загрузках»:
+> **RU.** Сервис автоответов в личке Telegram: ловит сообщения незнакомых, отсеивает скам
+> по взвешенным правилам и будит Claude, который пишет ответ с пометкой «Автоответ».
+> Работает на VPS под systemd, обновляется сам из этого репозитория.
 
-    scp ~/Downloads/tg-autoreply.tar.gz vps-riga: && ssh -t vps-riga 'mkdir -p tg-autoreply && tar xzf tg-autoreply.tar.gz -C tg-autoreply && sudo bash tg-autoreply/deploy/install.sh'
+## How it works
 
-Установщик спросит пароль sudo, потом по очереди (ввод скрыт): api_id и api_hash
-приложения Telegram, токен бота, API-токен задачи Claude. Потом вход в Telegram:
-номер, код из приложения, пароль двухэтапной проверки, если он есть.
-Обновление — та же команда с новым архивом: секреты и вход он заново не спрашивает.
+```mermaid
+sequenceDiagram
+    participant S as Stranger
+    participant T as Telethon userbot (VPS)
+    participant F as Scam filter
+    participant C as Claude routine
+    participant O as Owner (Telegram bot)
 
-## Команды бота (принимает только от Сергея)
-- `/status` — состояние и счётчики за сутки
-- `/pause`, `/resume` — выключить и включить автоответы (первый запуск — на паузе)
-- `/test` — проверить связь с Claude: через минуту-две придёт «Связь есть»
-- `/unscam <чат>` — снять пометку скама; `/ignore <чат>`, `/unignore <чат>` — не отвечать в чате
+    S->>T: private message
+    T->>F: score message (weights accumulate per chat)
+    alt score ≥ 6
+        F->>O: "Looks like a scam: reason"
+    else
+        T->>T: debounce 20 s (people write in bursts)
+        T->>C: fire event: chat history + signed reply token
+        C->>T: POST /reply {token, text}
+        T->>T: checks: token, newer message, content block, rate limits
+        T->>S: "Автоответ (…не на связи)" + reply
+        C-->>O: POST /notify for calls, money, anything unclear
+    end
+```
 
-## Что где на сервере
-- код: `/srv/tg-autoreply/releases/<время>`, рабочий — симлинк `current`; окружение Python — `/srv/tg-autoreply/venv`
-- секреты: `/etc/credstore/tg-autoreply.*` (root, 600), в процесс — через `LoadCredential=`
-- настройки (не секреты): `/etc/tg-autoreply/config.env`
-- сессия Telegram и состояние: `/var/lib/tg-autoreply` (700, пользователь tg-autoreply)
-- HTTPS: Caddy, `/etc/caddy/sites/tg-autoreply.caddy`; наружу только /reply, /notify, /flag, /health
+- **Scam filter** (`rules.py`). Weighted signals collected from real fake-recruiter chats:
+  requests for bank cards or SMS codes, "fill in this form" links, upfront fees, moving to other
+  messengers, crypto arbitrage and so on. Scores add up across a conversation because a scam
+  usually unfolds over 3–4 messages. 6+ points closes the chat; 3–5 makes the agent ask for a
+  vacancy link and company tax ID first.
+- **Agent boundary.** The agent never talks to Telegram directly. It gets an HMAC-signed token
+  bound to one chat and one message (24 h) and can only call `/reply`, `/notify` or `/flag`.
+  The server rejects replies containing phone or card numbers, replies to an outdated message
+  (`409 newer_message`), and anything over the limits (5 replies per chat per day, 20 per hour).
+- **Human in charge.** If the owner writes in a chat himself, the bot stays silent there for 24 h.
+  Owner commands in the bot: `/status`, `/pause`, `/resume`, `/test`, `/again <chat> <note>`
+  (ask the agent to add to its last reply), `/unscam`, `/ignore`, `/unignore`.
+- **Resilience.** Events that fail to reach the agent are queued in SQLite and retried.
 
-## Обслуживание
-- журнал: `ssh vps-riga 'journalctl -u tg-autoreply -f'`
-- что настроено (без значений): `ssh -t vps-riga 'sudo tg-autoreply-setup status'`
-- новый токен задачи Claude: `ssh -t vps-riga 'sudo tg-autoreply-setup secrets fire_token'`
-- войти в Telegram заново: `ssh -t vps-riga 'sudo tg-autoreply-setup login'`
-- выключить совсем: `ssh -t vps-riga 'sudo systemctl disable --now tg-autoreply'`
-- закрыть доступ к аккаунту: Telegram → Настройки → Устройства → «vps-riga (автоответы)»
+## Stack
 
-## Код
-`tg_autoreply/core.py` — логика без Telegram и HTTP, её проверяет `python3 tests/test_core.py`.
-`rules.py` — фильтр скама и запрет телефонов и карт в ответах. `__main__.py` — Telethon,
-бот, HTTP на 127.0.0.1:8787. `login.py` — вход в Telegram. `deploy/` — установщик,
-юнит systemd, Caddy, шаблон настроек.
+Python 3.10+ · [Telethon](https://docs.telethon.dev/) (MTProto userbot) · aiohttp · SQLite ·
+Telegram Bot API · Claude Code routines API · systemd (credentials, sandboxing, timers) ·
+Caddy (automatic HTTPS).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `tg_autoreply/core.py` | All logic, free of Telegram and HTTP: debounce, tokens, limits, commands |
+| `tg_autoreply/rules.py` | Scam signals and weights, outgoing content blocklist |
+| `tg_autoreply/__main__.py` | Wiring: Telethon client, bot long polling, HTTP API on 127.0.0.1:8787 |
+| `tg_autoreply/store.py` | SQLite key-value store with TTLs, event counters, retry queue |
+| `tests/test_core.py` | Scenario tests with fake Telegram, bot and agent |
+| `deploy/` | Installer, systemd units, Caddy site, self-update script |
+
+## Tests
+
+```
+python3 tests/test_core.py
+```
+
+No network and no Telegram account needed: the core is tested against in-memory fakes
+(scam scenarios, debounce, tokens, limits, owner takeover, retries, `/again`).
+
+## Deployment
+
+```
+sudo bash deploy/install.sh
+```
+
+The installer targets Ubuntu and follows a few rules:
+
+- code in `/srv/tg-autoreply/releases/<timestamp>` with an atomic `current` symlink;
+- a dedicated `nologin` system user; the Python venv is owned by a different user;
+- secrets (Telegram API keys, bot token, routine token) live in `/etc/credstore`, root-only,
+  and reach the process via systemd `LoadCredential=`, never through environment or git;
+- the unit is sandboxed (`ProtectSystem=strict`, `PrivateTmp`, restricted address families, memory cap);
+- Caddy exposes only `/reply`, `/notify`, `/flag`, `/health` over HTTPS.
+
+### Self-update
+
+`tg-autoreply-update.timer` checks this repository every 2 minutes. A new commit on `main` is
+unpacked into a fresh release, tested, switched in and health-checked; if the service does not
+come back, it rolls back to the previous release. The result is reported to the owner in Telegram.
+Enable with `sudo tg-autoreply-setup autoupdate`.

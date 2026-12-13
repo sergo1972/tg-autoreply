@@ -287,31 +287,31 @@ async def t_debounce():
 
 async def t_scam():
     core, tg, bot, fire, clock = make()
-    vero = Peer(1001, "Вероника", username="nikadream_workru")
-    await incoming(core, tg, 1001, vero, "Здравствуйте! Да, вакансии актуальны. Нам нельзя переходить по ссылкам, пришлите, пожалуйста, резюме текстом.")
+    scam1 = Peer(1001, "Кандидат-1", username="hr_vacancy_1")
+    await incoming(core, tg, 1001, scam1, "Здравствуйте! Да, вакансии актуальны. Нам нельзя переходить по ссылкам, пришлите, пожалуйста, резюме текстом.")
     assert "Подозрения сервера: 3 балл." in fire.texts[-1]
-    await incoming(core, tg, 1001, vero, "Спасибо! Подскажите, какое у вас гражданство? И это будет основная работа или подработка?")
+    await incoming(core, tg, 1001, scam1, "Спасибо! Подскажите, какое у вас гражданство? И это будет основная работа или подработка?")
     assert "Подозрения сервера: 5 балл." in fire.texts[-1]
     vtok = token_from(fire.texts[-1])
     n = len(fire.texts)
-    await incoming(core, tg, 1001, vero, "Обучение оплачивается. Собеседование проходит в Zoom в формате аудио с визуальным подкреплением, с личного телефона. Пришлите скриншот, что Zoom установлен.")
+    await incoming(core, tg, 1001, scam1, "Обучение оплачивается. Собеседование проходит в Zoom в формате аудио с визуальным подкреплением, с личного телефона. Пришлите скриншот, что Zoom установлен.")
     assert len(fire.texts) == n  # скам: Claude не будим
-    assert "Похоже на скам: Вероника (@nikadream_workru), t.me/nikadream_workru" in bot.msgs[-1]
+    assert "Похоже на скам: Кандидат-1 (@hr_vacancy_1), t.me/hr_vacancy_1" in bot.msgs[-1]
     assert "/unscam 1001" in bot.msgs[-1]
-    print("A. Вероника — Сергею:\n" + bot.msgs[-1] + "\n")
+    print("A. Кандидат-1 — Сергею:\n" + bot.msgs[-1] + "\n")
     m = len(bot.msgs)
-    await incoming(core, tg, 1001, vero, "Заполните анкету: банк для СБП, номер телефона, обстановка во время собеседования")
+    await incoming(core, tg, 1001, scam1, "Заполните анкету: банк для СБП, номер телефона, обстановка во время собеседования")
     assert len(bot.msgs) == m and len(fire.texts) == n
     st, d = await core.api_reply(vtok, "Здравствуйте")
     assert st == 409 and d["error"] == "scam"
 
-    await incoming(core, tg, 1002, Peer(1002, "Алевтина", username="ALPhr_99"), "Вакансия эксклюзивная, через партнёрство с ООО «НКА» и Инстамарт Сервис, на hh её не выкладывали. Договор подписывается пакетом документов и электронной подписью, обучение в Zoom.")
-    assert "Похоже на скам: Алевтина" in bot.msgs[-1]
-    await incoming(core, tg, 1003, Peer(1003, "Карина", username="karinka_n0"), "Работа в арбитраже USDT, доход от 35 000 в неделю, напишите руководителю @Roman_S1S")
+    await incoming(core, tg, 1002, Peer(1002, "Кандидат-2", username="hr_vacancy_2"), "Вакансия эксклюзивная, через партнёрство с ООО «НКА» и Инстамарт Сервис, на hh её не выкладывали. Договор подписывается пакетом документов и электронной подписью, обучение в Zoom.")
+    assert "Похоже на скам: Кандидат-2" in bot.msgs[-1]
+    await incoming(core, tg, 1003, Peer(1003, "Кандидат-3", username="hr_vacancy_3"), "Работа в арбитраже USDT, доход от 35 000 в неделю, напишите руководителю @Roman_S1S")
     assert "криптовалюта" in bot.msgs[-1]
     print("B, C ok")
 
-    maria = Peer(1004, "Мария", username="rest_danang")
+    maria = Peer(1004, "Мария", username="cafe_hr")
     k = len(bot.msgs)
     await incoming(core, tg, 1004, maria, "Здравствуйте, Сергей! Мы рассмотрели ваш отклик на вакансию повара в ресторан в Дананге. Когда вам удобно созвониться в Zoom? Какая зарплата ожидается?")
     assert "Подозрения" not in fire.texts[-1] and len(bot.msgs) == k
@@ -320,13 +320,13 @@ async def t_scam():
     mtok = token_from(fire.texts[-1])
     print("D ok (настоящий HR без пометок)")
 
-    await incoming(core, tg, 1005, Peer(1005, "Никита"), "Анкета: 1. ФИО 2. Номер телефона 3. Какой у вас банк (для выплат по СБП)?")
-    assert "Похоже на скам: Никита (без @)." in bot.msgs[-1]
+    await incoming(core, tg, 1005, Peer(1005, "Кандидат-4"), "Анкета: 1. ФИО 2. Номер телефона 3. Какой у вас банк (для выплат по СБП)?")
+    assert "Похоже на скам: Кандидат-4 (без @)." in bot.msgs[-1]
     await incoming(core, tg, 1006, Peer(1006, "А", username="a_hr"), "Все хорошо, только имеется ли «классический» банк, Альфа, Т, Сбер, Газпром, ВТБ? Государство хочет пристальнее глядеть за доходами.")
     assert "классические" in bot.msgs[-1]
     print("E, F ok")
 
-    st, d = await core.api_flag(mtok, "Мария (@rest_danang) — просит перевести деньги за визу")
+    st, d = await core.api_flag(mtok, "Мария (@cafe_hr) — просит перевести деньги за визу")
     assert st == 200 and bot.msgs[-1].startswith("Claude считает это скамом: Мария")
     assert (await core.api_reply(mtok, "Здравствуйте"))[1]["error"] == "scam"
     await core.on_bot_command(OWNER, "/unscam 1004")
