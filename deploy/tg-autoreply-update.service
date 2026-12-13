@@ -1,0 +1,9 @@
+[Unit]
+Description=Автоответы Telegram: самообновление из GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tg-autoreply-update
+TimeoutStartSec=600

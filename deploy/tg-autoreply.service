@@ -1,0 +1,45 @@
+# Автоответы в личке Telegram Сергея через Claude.
+# Код: /srv/tg-autoreply/current, секреты: /etc/credstore/tg-autoreply.*,
+# настройки: /etc/tg-autoreply/config.env, состояние: /var/lib/tg-autoreply.
+[Unit]
+Description=Telegram autoreplies (Telethon userbot + Claude routine)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=tg-autoreply
+Group=tg-autoreply
+WorkingDirectory=/srv/tg-autoreply/current
+EnvironmentFile=/etc/tg-autoreply/config.env
+Environment=STATE_DIR=/var/lib/tg-autoreply PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/srv/tg-autoreply/venv/bin/python -m tg_autoreply
+LoadCredential=api_id:/etc/credstore/tg-autoreply.api_id
+LoadCredential=api_hash:/etc/credstore/tg-autoreply.api_hash
+LoadCredential=bot_token:/etc/credstore/tg-autoreply.bot_token
+LoadCredential=fire_token:/etc/credstore/tg-autoreply.fire_token
+LoadCredential=token_key:/etc/credstore/tg-autoreply.token_key
+StateDirectory=tg-autoreply
+StateDirectoryMode=0700
+UMask=0077
+# Код 3 = нет входа в Telegram: перезапуск не поможет, бот уже написал Сергею.
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=3
+MemoryMax=300M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

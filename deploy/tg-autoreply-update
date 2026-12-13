@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Самообновление автоответов: забирает код из репозитория GitHub и ставит новую версию.
+# Запускает таймер tg-autoreply-update.timer раз в 2 минуты (от root).
+#
+#   1. git fetch из открытого репозитория по HTTPS (ключи не нужны);
+#   2. новый коммит → релиз в /srv/tg-autoreply/releases/<время>-<коммит>;
+#   3. тесты (tests/test_core.py) — упали: не ставим, Сергею строка в бота;
+#   4. зависимости, переключение current, перезапуск, проверка /health;
+#   5. /health не ответил — откат на прошлый релиз, Сергею строка.
+# Ставится только код приложения и юнит; Caddy, секреты и настройки не трогает.
+set -euo pipefail
+
+APP=tg-autoreply
+BASE=/srv/$APP
+ETC=/etc/$APP
+STATE=/var/lib/$APP-update
+OWNER=$(stat -c %U "$BASE/releases")
+# shellcheck disable=SC1091
+. "$ETC/update.env"   # REPO=https://github.com/…  BRANCH=main
+BRANCH=${BRANCH:-main}
+
+exec 9>"/run/$APP-update.lock"
+flock -n 9 || exit 0
+
+notify() {
+  python3 -I - "$1" <<'PY' || true
+import json, sqlite3, sys, urllib.request
+text = sys.argv[1]
+token = open("/etc/credstore/tg-autoreply.bot_token").read().strip()
+row = sqlite3.connect("file:/var/lib/tg-autoreply/state.db?mode=ro", uri=True).execute(
+    "SELECT v FROM kv WHERE k='owner_id'").fetchone()
+if not row or not token or token == "none":
+    sys.exit(0)
+req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                             data=json.dumps({"chat_id": json.loads(row[0]), "text": text}).encode(),
+                             headers={"Content-Type": "application/json"})
+urllib.request.urlopen(req, timeout=15).read()
+PY
+}
+
+export GIT_TERMINAL_PROMPT=0
+install -d -m 700 "$STATE"
+if [ ! -d "$STATE/repo.git" ]; then
+  git init -q --bare "$STATE/repo.git"
+  git -C "$STATE/repo.git" remote add origin "$REPO"
+fi
+git -C "$STATE/repo.git" remote set-url origin "$REPO"
+git -C "$STATE/repo.git" fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+NEW=$(git -C "$STATE/repo.git" rev-parse "origin/$BRANCH")
+CUR=$(cat "$STATE/deployed" 2>/dev/null || true)
+[ "$NEW" = "$CUR" ] && exit 0
+[ "$NEW" = "$(cat "$STATE/bad" 2>/dev/null || true)" ] && exit 0
+
+SHORT=${NEW:0:7}
+SUBJ=$(git -C "$STATE/repo.git" log -1 --format=%s "$NEW")
+TS=$(date -u +%Y%m%dT%H%M%S)
+REL=$BASE/releases/$TS-$SHORT
+install -d -o "$OWNER" -g "$APP" -m 755 "$REL"
+git -C "$STATE/repo.git" archive "$NEW" tg_autoreply requirements.txt README.md tests deploy | tar -x -C "$REL"
+chown -R "$OWNER:$APP" "$REL"
+find "$REL" -type d -exec chmod 755 {} +
+find "$REL" -type f -exec chmod 644 {} +
+
+fail() {
+  echo "$NEW" > "$STATE/bad"
+  notify "Обновление $SHORT («$SUBJ») не поставил: $1. Работает прежняя версия."
+  exit 1
+}
+
+if ! out=$(cd "$REL" && runuser -u "$OWNER" -- "$BASE/venv/bin/python" -I tests/test_core.py 2>&1); then
+  echo "$out" | tail -20
+  fail "тесты не прошли ($(echo "$out" | tail -1 | cut -c1-200))"
+fi
+runuser -u "$OWNER" -- "$BASE/venv/bin/pip" install -q --disable-pip-version-check -r "$REL/requirements.txt" \
+  || fail "не поставились зависимости"
+
+PREV=$(readlink "$BASE/current")
+if ! cmp -s "$REL/deploy/$APP.service" "/etc/systemd/system/$APP.service"; then
+  install -o root -g root -m 644 "$REL/deploy/$APP.service" "/etc/systemd/system/$APP.service"
+  systemctl daemon-reload
+fi
+for f in tg-autoreply-update tg-autoreply-setup; do
+  cmp -s "$REL/deploy/$f" "/usr/local/sbin/$f" || install -o root -g root -m 755 "$REL/deploy/$f" "/usr/local/sbin/$f"
+done
+
+ln -sfn "releases/$TS-$SHORT" "$BASE/current.new"
+mv -Tf "$BASE/current.new" "$BASE/current"
+chown -h "$OWNER:$APP" "$BASE/current"
+systemctl restart "$APP"
+ok=""
+for _ in $(seq 1 30); do
+  if curl -fsS -m 3 http://127.0.0.1:8787/health 2>/dev/null | grep -q '"telegram": "connected"'; then ok=1; break; fi
+  sleep 2
+done
+if [ -z "$ok" ]; then
+  journalctl -u "$APP" -n 20 --no-pager || true
+  ln -sfn "$PREV" "$BASE/current.new"
+  mv -Tf "$BASE/current.new" "$BASE/current"
+  systemctl restart "$APP"
+  fail "после перезапуска сервис не ответил, откатил"
+fi
+echo "$NEW" > "$STATE/deployed"
+rm -f "$STATE/bad"
+notify "Обновил автоответы: $SHORT «$SUBJ». Работает."
+
+# Хранить 5 последних релизов.
+cd "$BASE/releases"
+cur=$(basename "$(readlink -f "$BASE/current")")
+ls -1t | tail -n +6 | while read -r d; do [ "$d" = "$cur" ] || rm -rf -- "$d"; done

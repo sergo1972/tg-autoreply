@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Секреты и вход в Telegram для автоответов. Только через sudo.
+#
+#   sudo tg-autoreply-setup secrets             спросить секреты, которых ещё нет
+#   sudo tg-autoreply-setup secrets fire_token  заменить один секрет (например, новый токен задачи Claude)
+#   sudo tg-autoreply-setup login               войти в Telegram (если вход уже есть — просто проверит)
+#   sudo tg-autoreply-setup status              что настроено: только «есть / нет», без значений
+#
+# Секреты лежат в /etc/credstore/tg-autoreply.<имя> (root, 600). Сервис получает их
+# через LoadCredential= и не видит сами файлы. Значения нигде не печатаются.
+set -euo pipefail
+
+APP=tg-autoreply
+CRED=/etc/credstore
+STATE=/var/lib/$APP
+SRC_DEPLOY="${SRC_DEPLOY:-/srv/$APP/current/deploy}"
+BASE=/srv/$APP
+NAMES=(api_id api_hash bot_token fire_token)
+
+[ "$(id -u)" -eq 0 ] || { echo "Запускай через sudo: sudo $0 ${*:-}" >&2; exit 1; }
+
+file() { echo "$CRED/$APP.$1"; }
+have() { [ -s "$(file "$1")" ]; }
+
+write_secret() {  # имя значение
+  local f
+  f=$(file "$1")
+  ( umask 077; printf '%s' "$2" > "$f.tmp" )
+  chown root:root "$f.tmp"
+  chmod 600 "$f.tmp"
+  mv -f "$f.tmp" "$f"
+}
+
+hint() {
+  case $1 in
+    api_id)     echo "api_id приложения Telegram: my.telegram.org → API development tools (то же приложение, что у tg на маке)";;
+    api_hash)   echo "api_hash оттуда же (32 символа)";;
+    bot_token)  echo "токен бота @KIllerScamerRubot: чат с @BotFather, сообщение после создания бота («Use this token to access the HTTP API»)";;
+    fire_token) echo "токен задачи Claude: claude.ai/code/routines → «Ответ в Telegram (сервер)» → Add another trigger → API → Generate token (показывается один раз; Enter — пропустить)";;
+  esac
+}
+
+valid() {
+  case $1 in
+    api_id)     [[ $2 =~ ^[0-9]{4,12}$ ]];;
+    api_hash)   [[ $2 =~ ^[0-9a-f]{32}$ ]];;
+    bot_token)  [[ $2 =~ ^[0-9]{6,12}:[A-Za-z0-9_-]{30,}$ ]];;
+    fire_token) [[ $2 =~ ^sk-ant-[A-Za-z0-9_-]{20,}$ ]];;
+    *) return 1;;
+  esac
+}
+
+check_bot() {  # токен идёт в curl через stdin, а не в командную строку (её видят все в ps)
+  local r
+  r=$(printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$1" | curl -sS -m 15 -K - 2>/dev/null || true)
+  if [[ $r == *'"ok":true'* ]]; then
+    echo "  Telegram: это бот @$(printf '%s' "$r" | sed -n 's/.*"username":"\([^"]*\)".*/\1/p')"
+    return 0
+  fi
+  if [[ $r == *'"ok":false'* ]]; then
+    echo "  Telegram не принял этот токен бота. Скопируй его из чата с @BotFather ещё раз."
+    return 1
+  fi
+  echo "  Не смог проверить токен (нет связи с api.telegram.org) — сохраняю как есть."
+  return 0
+}
+
+ask() {  # имя
+  local v
+  while true; do
+    read -rsp "$(hint "$1"): " v
+    echo
+    v="${v//[[:space:]]/}"
+    if [ -z "$v" ] && [ "$1" = fire_token ]; then
+      write_secret fire_token none
+      echo "  пропустил: пока токена нет, сообщения до Claude не дойдут (задать потом: sudo tg-autoreply-setup secrets fire_token)"
+      return
+    fi
+    if ! valid "$1" "$v"; then
+      echo "  не похоже на $1. Вставь значение целиком ещё раз."
+      continue
+    fi
+    if [ "$1" = bot_token ] && ! check_bot "$v"; then
+      continue
+    fi
+    write_secret "$1" "$v"
+    echo "  сохранил"
+    return
+  done
+}
+
+cmd_secrets() {
+  install -d -o root -g root -m 700 "$CRED"
+  local only_missing="" n
+  local list=("$@")
+  if [ ${#list[@]} -eq 0 ]; then
+    list=("${NAMES[@]}")
+    only_missing=1
+  fi
+  for n in "${list[@]}"; do
+    case " ${NAMES[*]} " in
+      *" $n "*) ;;
+      *) echo "Нет такого секрета: $n. Есть: ${NAMES[*]}" >&2; exit 1;;
+    esac
+    if [ -n "$only_missing" ] && have "$n"; then
+      echo "$n — уже есть"
+      continue
+    fi
+    ask "$n"
+  done
+  if ! have token_key; then
+    write_secret token_key "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    echo "token_key — создал (ключ подписи токенов для ответов Claude)"
+  fi
+  if [ -z "$only_missing" ] && systemctl is-active -q "$APP"; then
+    systemctl restart "$APP"
+    echo "Перезапустил $APP с новым значением."
+  fi
+}
+
+cmd_login() {
+  local n was_active=""
+  for n in api_id api_hash; do
+    have "$n" || { echo "Сначала секреты: sudo tg-autoreply-setup secrets" >&2; exit 1; }
+  done
+  [ -x "$BASE/venv/bin/python" ] || { echo "Нет $BASE/venv: сначала установка (install.sh)" >&2; exit 1; }
+  if systemctl is-active -q "$APP"; then
+    was_active=1
+    systemctl stop "$APP"
+  fi
+  install -d -o "$APP" -g "$APP" -m 700 "$STATE"
+  # api_id и api_hash передаём так же, как systemd: файлами в CREDENTIALS_DIRECTORY.
+  LOGIN_TMP=$(mktemp -d "/run/$APP-login.XXXXXX")
+  trap 'rm -rf "$LOGIN_TMP"' EXIT
+  cp "$(file api_id)" "$LOGIN_TMP/api_id"
+  cp "$(file api_hash)" "$LOGIN_TMP/api_hash"
+  chown -R "$APP:$APP" "$LOGIN_TMP"
+  chmod 700 "$LOGIN_TMP"
+  chmod 600 "$LOGIN_TMP"/*
+  echo "Вход в Telegram. Код придёт в приложение Telegram (чат «Telegram»), его нельзя никому пересылать."
+  ( cd "$BASE/current" && runuser -u "$APP" -- env CREDENTIALS_DIRECTORY="$LOGIN_TMP" STATE_DIR="$STATE" \
+      PYTHONDONTWRITEBYTECODE=1 "$BASE/venv/bin/python" -m tg_autoreply.login )
+  rm -rf "$LOGIN_TMP"
+  trap - EXIT
+  if [ -n "$was_active" ]; then
+    systemctl start "$APP"
+  fi
+}
+
+cmd_status() {
+  local n
+  echo "Секреты (только наличие):"
+  for n in "${NAMES[@]}" token_key; do
+    if ! have "$n"; then
+      echo "  $n: НЕТ"
+    elif grep -qx none "$(file "$n")"; then
+      echo "  $n: пропущен"
+    else
+      echo "  $n: есть"
+    fi
+  done
+  if [ -s "$STATE/telegram.session" ]; then
+    echo "Вход в Telegram: файл сессии есть"
+  else
+    echo "Вход в Telegram: нет (sudo tg-autoreply-setup login)"
+  fi
+  echo "Настройки: /etc/$APP/config.env"
+  grep -E '^(PUBLIC_URL|FIRE_URL|START_PAUSED|REPLY_TO_CONTACTS)=' "/etc/$APP/config.env" 2>/dev/null | sed 's/^/  /' || true
+  systemctl --no-pager --lines=0 status "$APP" || true
+  echo -n "health: "
+  curl -fsS -m 5 http://127.0.0.1:8787/health || echo "не отвечает"
+  echo
+}
+
+cmd_autoupdate() {
+  local repo="${1:-https://github.com/sergo1972/tg-autoreply.git}"
+  command -v git >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q git >/dev/null
+  printf 'REPO=%s\nBRANCH=main\n' "$repo" > "/etc/$APP/update.env"
+  chmod 644 "/etc/$APP/update.env"
+  for f in tg-autoreply-update.service tg-autoreply-update.timer; do
+    [ -f "$SRC_DEPLOY/$f" ] && install -o root -g root -m 644 "$SRC_DEPLOY/$f" "/etc/systemd/system/$f"
+  done
+  [ -f "$SRC_DEPLOY/tg-autoreply-update" ] && install -o root -g root -m 755 "$SRC_DEPLOY/tg-autoreply-update" /usr/local/sbin/tg-autoreply-update
+  systemctl daemon-reload
+  systemctl enable -q --now tg-autoreply-update.timer
+  echo "Самообновление включено: раз в 2 минуты из $repo"
+  echo "Журнал: journalctl -u tg-autoreply-update -n 30"
+}
+
+case "${1:-}" in
+  secrets) shift; cmd_secrets "$@";;
+  login)   cmd_login;;
+  status)  cmd_status;;
+  autoupdate) shift; cmd_autoupdate "$@";;
+  *) sed -n '2,10p' "$0"; exit 1;;
+esac

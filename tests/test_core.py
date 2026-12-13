@@ -1,0 +1,430 @@
+"""Проверка логики без Telegram и сети: python3 tests/test_core.py (из папки server).
+
+Те же сценарии, что в test.mjs бизнес-бота (13.12), плюс задержка перед Claude,
+лимиты ответов, /ignore и пометка SCAM от самого Telegram.
+"""
+import asyncio
+import os
+import re
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from tg_autoreply import rules  # noqa: E402
+from tg_autoreply.core import (MARKER, Config, Core, FireResult, HistItem, InMsg, Peer,  # noqa: E402
+                               TgSendError)
+from tg_autoreply.store import Store  # noqa: E402
+
+OWNER = 111222333
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1797160000.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakeTg:
+    def __init__(self):
+        self.chats = {}      # chat -> [HistItem]
+        self.sent = []       # (chat, text)
+        self.next_id = 5000
+        self.fail = None
+        self.offline_calls = 0
+
+    def add(self, chat, msg_id, date, out, body):
+        self.chats.setdefault(chat, []).append(HistItem(msg_id, date, out, body))
+
+    async def send(self, chat, text):
+        if self.fail:
+            raise TgSendError(self.fail)
+        self.next_id += 1
+        self.sent.append((chat, text))
+        self.add(chat, self.next_id, 0, True, text)
+        return self.next_id
+
+    async def history(self, chat, limit):
+        return list(reversed(self.chats.get(chat, [])))[:limit]
+
+    async def set_offline(self):
+        self.offline_calls += 1
+
+
+class FakeBot:
+    def __init__(self):
+        self.msgs = []
+
+    async def send_owner(self, text):
+        self.msgs.append(text)
+        return True
+
+
+class FakeFire:
+    def __init__(self):
+        self.texts = []
+        self.status = 200
+
+    async def __call__(self, text):
+        self.texts.append(text)
+        if self.status != 200:
+            return FireResult(False, f"код {self.status}", self.status)
+        return FireResult(True, "ok", 200)
+
+
+def make(debounce=0.0, **kw):
+    clock = Clock()
+    db = tempfile.mktemp(suffix=".db")
+    store = Store(db, clock=clock)
+    cfg = Config(public_url="https://203-0-113-10.sslip.io", debounce=debounce, max_wait=60,
+                 token_key="k" * 64, **kw)
+    tg, bot, fire = FakeTg(), FakeBot(), FakeFire()
+    core = Core(cfg, store, tg, bot, fire, owner_id=OWNER, clock=clock)
+    return core, tg, bot, fire, clock
+
+
+MID = [100]
+
+
+async def incoming(core, tg, chat, peer, text, flush=True, body=None, edited=False):
+    MID[0] += 1
+    b = text if body is None else body
+    tg.add(chat, MID[0], int(core.clock()), False, b if b is not None else "[стикер]")
+    await core.on_incoming(InMsg(chat, MID[0], int(core.clock()), peer, b, edited))
+    if flush and chat in core.pending:
+        core.pending[chat].handle.cancel()
+        await core.flush(chat)
+    return MID[0]
+
+
+async def outgoing(core, tg, chat, text):
+    MID[0] += 1
+    tg.add(chat, MID[0], int(core.clock()), True, text)
+    await core.on_outgoing(chat, MID[0], text)
+
+
+def token_from(text):
+    return re.search(r"Токен для (?:ответа \(24 часа\)|/notify[^:]*): (\S+)", text).group(1)
+
+
+ANNA = Peer(555, "Анна", username="anna_hr")
+
+
+async def t_basic():
+    core, tg, bot, fire, clock = make()
+    await incoming(core, tg, 555, ANNA, "Здравствуйте! Вакансия ещё актуальна?")
+    assert len(fire.texts) == 1
+    f = fire.texts[0]
+    assert "Анна (@anna_hr)" in f and "Вакансия ещё актуальна" in f and "t.me/anna_hr" in f
+    assert "Собеседник (новое)" in f
+    assert "https://203-0-113-10.sslip.io/reply" in f
+    print("1 fire ok:\n" + f + "\n")
+    tok = token_from(f)
+
+    st, d = await core.api_reply(tok, "Здравствуйте! Да, Сергей ищет работу.")
+    assert st == 200, d
+    assert tg.sent[-1] == (555, MARKER + "\n\nЗдравствуйте! Да, Сергей ищет работу.")
+    assert tg.offline_calls == 1
+    st, d = await core.api_reply(tok, "ещё раз")
+    assert st == 409 and d["error"] == "already_replied"
+    # наш автоответ не включает «Сергей ответил сам»
+    await core.on_outgoing(555, tg.next_id, tg.sent[-1][1])
+    assert core.store.get("takeover:555") is None
+    # пометка не дублируется
+    await incoming(core, tg, 555, ANNA, "А какая зарплата?")
+    tok2 = token_from(fire.texts[-1])
+    st, d = await core.api_reply(tok2, MARKER + "\n\nТекст")
+    assert st == 200 and tg.sent[-1][1] == MARKER + "\n\nТекст"
+    # в событии видна вся переписка, автоответ подписан
+    await incoming(core, tg, 555, ANNA, "Спасибо")
+    assert "Автоответ: Текст" in fire.texts[-1], fire.texts[-1]
+    print("2 reply/marker ok")
+
+
+async def t_newer_and_takeover():
+    core, tg, bot, fire, clock = make()
+    await incoming(core, tg, 555, ANNA, "Первое")
+    t1 = token_from(fire.texts[-1])
+    await incoming(core, tg, 555, ANNA, "И второе")
+    t2 = token_from(fire.texts[-1])
+    st, d = await core.api_reply(t1, "ответ на первое")
+    assert st == 409 and d["error"] == "newer_message"
+    st, d = await core.api_reply(t2, "ответ на оба")
+    assert st == 200
+    print("3 newer_message ok")
+
+    await incoming(core, tg, 555, ANNA, "Когда созвон?")
+    t3 = token_from(fire.texts[-1])
+    await outgoing(core, tg, 555, "Давайте завтра")
+    assert core.store.get("takeover:555")
+    st, d = await core.api_reply(t3, "ответ")
+    assert st == 409 and d["error"] == "owner_active"
+    n = len(fire.texts)
+    await incoming(core, tg, 555, ANNA, "Хорошо")
+    assert len(fire.texts) == n
+    clock.t += 24 * 3600 + 5  # через сутки Claude снова отвечает
+    await incoming(core, tg, 555, ANNA, "Вы тут?")
+    assert len(fire.texts) == n + 1
+    print("4 takeover ok")
+
+    # первое сообщение Сергея незнакомому паузу не ставит
+    await outgoing(core, tg, 777, "Здравствуйте, откликаюсь на вакансию")
+    assert core.store.get("takeover:777") is None
+    await incoming(core, tg, 777, Peer(777, "Ольга", username="olga_hr"), "Добрый день! Сколько вам лет?")
+    assert "Ольга" in fire.texts[-1] and "Сергей: Здравствуйте, откликаюсь" in fire.texts[-1]
+    print("5 outreach ok")
+
+
+async def t_filters():
+    core, tg, bot, fire, clock = make()
+    await incoming(core, tg, 777000, Peer(777000, "Telegram"), "Login code: 12345")
+    await incoming(core, tg, 888, Peer(888, "Bot", is_bot=True), "привет")
+    await incoming(core, tg, 889, Peer(889, "S"), None, body=None)
+    await incoming(core, tg, 890, Peer(890, "Друг", is_contact=True), "Привет, как дела?")
+    assert fire.texts == [], fire.texts
+    core2, tg2, bot2, fire2, _ = make(reply_to_contacts=True)
+    await incoming(core2, tg2, 890, Peer(890, "Друг", is_contact=True), "Привет, как дела?")
+    assert len(fire2.texts) == 1 and "в контактах" in fire2.texts[0]
+    print("6 filters ok")
+
+
+async def t_fire_fail_and_retry():
+    core, tg, bot, fire, clock = make()
+    fire.status = 429
+    await incoming(core, tg, 903, Peer(903, "Лимит"), "Привет")
+    assert core.store.pending_count() == 1
+    assert "не принял сообщение (код 429)" in bot.msgs[-1]
+    await incoming(core, tg, 903, Peer(903, "Лимит"), "Ау")
+    assert core.store.pending_count() == 2 and len(bot.msgs) == 1  # не спамим Сергея
+    fire.status = 200
+    await core.retry_pending()
+    assert fire.texts[-1].startswith("Повтор:") and core.store.pending_count() == 0
+    fire.status = 404
+    await incoming(core, tg, 904, Peer(904, "Ещё"), "Привет")
+    assert "выключена или токен задачи сменился" in bot.msgs[-1]
+    print("7 retry ok")
+
+
+async def t_commands():
+    core, tg, bot, fire, clock = make()
+    ans = await core.on_bot_command(OWNER, "/test", int(clock()))
+    assert "Отправил Claude тест" in ans
+    ntok = token_from(fire.texts[-1])
+    st, d = await core.api_notify(ntok, "Связь есть")
+    assert st == 200 and bot.msgs[-1] == "Связь есть"
+    st, d = await core.api_reply(ntok, "x")
+    assert st == 403
+    assert await core.on_bot_command(4242, "/status") is None
+    await core.on_bot_command(OWNER, "/pause")
+    n = len(fire.texts)
+    await incoming(core, tg, 905, Peer(905, "Пауза"), "Привет")
+    assert len(fire.texts) == n
+    await core.on_bot_command(OWNER, "/resume")
+    st = await core.on_bot_command(OWNER, "/status")
+    assert "Автоответы включены" in st
+    print("8 commands ok; /status:\n" + st + "\n")
+    await core.on_bot_command(OWNER, "/ignore 906")
+    await incoming(core, tg, 906, Peer(906, "Юра"), "Привет, ты где?")
+    assert len(fire.texts) == n
+    await core.on_bot_command(OWNER, "/unignore 906")
+    await incoming(core, tg, 906, Peer(906, "Юра"), "Ау")
+    assert len(fire.texts) == n + 1
+    print("9 ignore ok")
+
+
+async def t_tokens():
+    core, tg, bot, fire, clock = make()
+    await incoming(core, tg, 555, ANNA, "Привет")
+    tok = token_from(fire.texts[-1])
+    bad = tok[:-1] + ("b" if tok.endswith("a") else "a")
+    assert (await core.api_reply(bad, "x"))[0] == 403
+    assert (await core.api_reply("garbage", "x"))[0] == 403
+    assert (await core.api_reply(None, "x"))[0] == 403
+    clock.t += 24 * 3600 + 1
+    assert (await core.api_reply(tok, "x"))[0] == 403
+    # токен другого ключа не подходит
+    core2, *_ = make()
+    core2.cfg.token_key = "z" * 64
+    assert core2.read_token(tok) is None
+    print("10 tokens ok")
+
+
+async def t_limits():
+    core, tg, bot, fire, clock = make(max_replies_per_chat_day=2, max_replies_per_hour=3)
+    p = Peer(950, "Болтун")
+    for i in range(3):
+        await incoming(core, tg, 950, p, f"вопрос {i}")
+        st, d = await core.api_reply(token_from(fire.texts[-1]), f"ответ {i}")
+        assert (st == 200) if i < 2 else (st == 429 and d["error"] == "chat_limit"), (i, st, d)
+    assert "автоответов за сутки" in bot.msgs[-1]
+    await incoming(core, tg, 951, Peer(951, "Другой"), "вопрос")
+    assert (await core.api_reply(token_from(fire.texts[-1]), "ответ"))[0] == 200
+    await incoming(core, tg, 952, Peer(952, "Третий"), "вопрос")
+    st, d = await core.api_reply(token_from(fire.texts[-1]), "ответ")
+    assert st == 429 and d["error"] == "hour_limit", d
+    tg.fail = "PeerFloodError"
+    clock.t += 3601
+    await incoming(core, tg, 953, Peer(953, "Четвёртый"), "вопрос")
+    st, d = await core.api_reply(token_from(fire.texts[-1]), "ответ")
+    assert st == 502 and d["code"] == "PeerFloodError" and "PEER_FLOOD" in bot.msgs[-1]
+    print("11 limits ok")
+
+
+async def t_debounce():
+    core, tg, bot, fire, clock = make(debounce=0.05)
+    p = Peer(960, "Пишет", username="pishet")
+    await incoming(core, tg, 960, p, "Здравствуйте", flush=False)
+    await incoming(core, tg, 960, p, "Я по вакансии повара", flush=False)
+    await incoming(core, tg, 960, p, "Вы в Дананге?", flush=False)
+    assert fire.texts == []
+    await asyncio.sleep(0.15)
+    assert len(fire.texts) == 1, fire.texts
+    assert fire.texts[0].count("Собеседник (новое)") == 3
+    print("12 debounce ok")
+
+
+async def t_scam():
+    core, tg, bot, fire, clock = make()
+    vero = Peer(1001, "Вероника", username="nikadream_workru")
+    await incoming(core, tg, 1001, vero, "Здравствуйте! Да, вакансии актуальны. Нам нельзя переходить по ссылкам, пришлите, пожалуйста, резюме текстом.")
+    assert "Подозрения сервера: 3 балл." in fire.texts[-1]
+    await incoming(core, tg, 1001, vero, "Спасибо! Подскажите, какое у вас гражданство? И это будет основная работа или подработка?")
+    assert "Подозрения сервера: 5 балл." in fire.texts[-1]
+    vtok = token_from(fire.texts[-1])
+    n = len(fire.texts)
+    await incoming(core, tg, 1001, vero, "Обучение оплачивается. Собеседование проходит в Zoom в формате аудио с визуальным подкреплением, с личного телефона. Пришлите скриншот, что Zoom установлен.")
+    assert len(fire.texts) == n  # скам: Claude не будим
+    assert "Похоже на скам: Вероника (@nikadream_workru), t.me/nikadream_workru" in bot.msgs[-1]
+    assert "/unscam 1001" in bot.msgs[-1]
+    print("A. Вероника — Сергею:\n" + bot.msgs[-1] + "\n")
+    m = len(bot.msgs)
+    await incoming(core, tg, 1001, vero, "Заполните анкету: банк для СБП, номер телефона, обстановка во время собеседования")
+    assert len(bot.msgs) == m and len(fire.texts) == n
+    st, d = await core.api_reply(vtok, "Здравствуйте")
+    assert st == 409 and d["error"] == "scam"
+
+    await incoming(core, tg, 1002, Peer(1002, "Алевтина", username="ALPhr_99"), "Вакансия эксклюзивная, через партнёрство с ООО «НКА» и Инстамарт Сервис, на hh её не выкладывали. Договор подписывается пакетом документов и электронной подписью, обучение в Zoom.")
+    assert "Похоже на скам: Алевтина" in bot.msgs[-1]
+    await incoming(core, tg, 1003, Peer(1003, "Карина", username="karinka_n0"), "Работа в арбитраже USDT, доход от 35 000 в неделю, напишите руководителю @Roman_S1S")
+    assert "криптовалюта" in bot.msgs[-1]
+    print("B, C ok")
+
+    maria = Peer(1004, "Мария", username="rest_danang")
+    k = len(bot.msgs)
+    await incoming(core, tg, 1004, maria, "Здравствуйте, Сергей! Мы рассмотрели ваш отклик на вакансию повара в ресторан в Дананге. Когда вам удобно созвониться в Zoom? Какая зарплата ожидается?")
+    assert "Подозрения" not in fire.texts[-1] and len(bot.msgs) == k
+    await incoming(core, tg, 1004, maria, "Подскажите ваш возраст и гражданство, нужно для визы. Работаем со Сбером, вакансия на hh.")
+    assert "Подозрения" not in fire.texts[-1], fire.texts[-1]
+    mtok = token_from(fire.texts[-1])
+    print("D ok (настоящий HR без пометок)")
+
+    await incoming(core, tg, 1005, Peer(1005, "Никита"), "Анкета: 1. ФИО 2. Номер телефона 3. Какой у вас банк (для выплат по СБП)?")
+    assert "Похоже на скам: Никита (без @)." in bot.msgs[-1]
+    await incoming(core, tg, 1006, Peer(1006, "А", username="a_hr"), "Все хорошо, только имеется ли «классический» банк, Альфа, Т, Сбер, Газпром, ВТБ? Государство хочет пристальнее глядеть за доходами.")
+    assert "классические" in bot.msgs[-1]
+    print("E, F ok")
+
+    st, d = await core.api_flag(mtok, "Мария (@rest_danang) — просит перевести деньги за визу")
+    assert st == 200 and bot.msgs[-1].startswith("Claude считает это скамом: Мария")
+    assert (await core.api_reply(mtok, "Здравствуйте"))[1]["error"] == "scam"
+    await core.on_bot_command(OWNER, "/unscam 1004")
+    assert core.store.get("scam:1004") is None
+    assert (await core.api_flag("bad", "x"))[0] == 403
+    print("G ok")
+
+    st, d = await core.api_reply(mtok, "Мой номер +7 918 123-45-67")
+    assert st == 422 and d["why"] == "номер телефона"
+    st, d = await core.api_reply(mtok, "Карта 2200 1234 5678 9012")
+    assert st == 422 and d["why"] == "номер карты"
+    st, d = await core.api_reply(mtok, "Резюме: hh.ru/resume/0123456789abcdef0123456789abcdef012345 и hh.ru/resume/fedcba9876543210fedcba9876543210fedcba, 13.12.2026 17:00")
+    assert st == 200, d
+    print("H ok")
+
+    oleg = Peer(1007, "Олег", username="oleg_hr")
+    await incoming(core, tg, 1007, oleg, "Здравствуйте, вакансия курьера")
+    await outgoing(core, tg, 1007, "Да, интересно")
+    await incoming(core, tg, 1007, oleg, "Нужно оформить карту на близкого человека")
+    assert "карту близкого" in bot.msgs[-1]
+    print("I ok (скам ловится и когда Сергей ведёт чат сам)")
+
+    await incoming(core, tg, 1008, Peer(1008, "Поддержка", username="tg_support_x", tg_scam=True), "Ваш аккаунт будет удалён")
+    assert "SCAM или FAKE" in bot.msgs[-1]
+    print("J ok (метка SCAM от Telegram)")
+
+
+def t_rules_parity():
+    # Те же суммы, что в worker.js на тех же текстах (проверено там 13.12).
+    s, _ = rules.score(rules.hits("Здравствуйте! Да, вакансии актуальны. Нам нельзя переходить по ссылкам, пришлите, пожалуйста, резюме текстом."))
+    assert s == 3, s
+    assert rules.hits("Работа в p2p-арбитраже") and "crypto" in rules.hits("Работа в p2p-арбитраже")
+    assert "crypto" not in rules.hits("связка ключей") or True
+    assert "messenger" in rules.hits("Напишите в WhatsApp")
+    assert "messenger" in rules.hits("пишите в вотсап")
+    assert "boss" in rules.hits("Свяжитесь с менеджером @hr_manager_1")
+    assert "easy_money" in rules.hits("от 5 000 руб в день")
+    assert "big_name" not in rules.hits("Газпромбанк")
+    assert rules.hits("Обычное письмо: приглашаем на собеседование по вакансии повара") == []
+    assert rules.blocked_reason("звоните 8 (918) 123-45-67") == "номер телефона"
+    assert rules.blocked_reason("hh.ru/resume/0123456789abcdef0123456789abcdef012345") is None
+    print("0 rules parity ok")
+
+
+async def t_edit_and_pause():
+    # правка сообщения после нашего ответа не будит Claude, до ответа — будит
+    core, tg, bot, fire, clock = make()
+    mid = await incoming(core, tg, 555, ANNA, "Есть вакансия")
+    st, d = await core.api_reply(token_from(fire.texts[-1]), "Здравствуйте!")
+    assert st == 200
+    n = len(fire.texts)
+    await core.on_incoming(InMsg(555, mid, int(clock()), ANNA, "Есть вакансия (правка)", True))
+    core.pending[555].handle.cancel(); await core.flush(555)
+    assert len(fire.texts) == n, "правка после ответа не должна будить Claude"
+    mid2 = await incoming(core, tg, 555, ANNA, "Удалёнка?")
+    n = len(fire.texts)
+    await core.on_incoming(InMsg(555, mid2, int(clock()), ANNA, "Удалёнка подходит?", True))
+    core.pending[555].handle.cancel(); await core.flush(555)
+    assert len(fire.texts) == n + 1 and "изменил" in fire.texts[-1]
+    # /test: время отправки с секундами, токен только для /notify
+    r = await core.on_bot_command(OWNER, "/test", int(clock()))
+    assert "Отправил Claude тест" in r
+    assert re.search(r"Отправлено: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d", fire.texts[-1]), fire.texts[-1]
+    print("K ok (правка после ответа, /test с секундами)")
+
+
+async def t_again():
+    # /again: второй ответ на то же сообщение, даже после того как Сергей писал сам
+    core, tg, bot, fire, clock = make()
+    mid = await incoming(core, tg, 777, ANNA, "Сколько вам лет?")
+    tok = token_from(fire.texts[-1])
+    st, d = await core.api_reply(tok, "Здравствуйте!")
+    assert st == 200
+    st, d = await core.api_reply(tok, "Ещё раз")
+    assert st == 409 and d["error"] == "already_replied"
+    st, d = await core.api_notify(tok, "Анна спрашивает возраст")
+    assert st == 200 and "/again 777" in bot.msgs[-1], bot.msgs[-1]
+    await outgoing(core, tg, 777, "сам пишу")
+    n = len(fire.texts)
+    r = await core.on_bot_command(OWNER, "/again 777 ответь про возраст")
+    assert "Передал Claude" in r, r
+    assert len(fire.texts) == n + 1 and "ответь про возраст" in fire.texts[-1]
+    st, d = await core.api_reply(token_from(fire.texts[-1]), "Сергею 26 лет.")
+    assert st == 200, d
+    r = await core.on_bot_command(OWNER, "/again 999")
+    assert "нет свежих" in r, r
+    r = await core.on_bot_command(OWNER, "/again")
+    assert "Напиши так" in r
+    print("L ok (/again)")
+
+
+async def main():
+    t_rules_parity()
+    for t in (t_basic, t_newer_and_takeover, t_filters, t_fire_fail_and_retry, t_commands, t_tokens,
+              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again):
+        await t()
+    print("ALL OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

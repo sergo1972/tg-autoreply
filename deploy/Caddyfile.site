@@ -1,0 +1,14 @@
+# Автоответы Telegram (tg-autoreply): наружу только API для Claude, остальное — 404.
+# Сервис слушает 127.0.0.1:8787; сертификат Caddy получает сам.
+@HOST@ {
+	@api path /reply /notify /flag /health
+	handle @api {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy 127.0.0.1:8787
+	}
+	handle {
+		respond 404
+	}
+}
