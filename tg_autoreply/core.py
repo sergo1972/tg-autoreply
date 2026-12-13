@@ -479,6 +479,30 @@ class Core:
 
     # ---------- команды Сергея в чате с ботом ----------
 
+    def _choose_chat(self, cmd: str) -> str:
+        """Команда без номера чата: готовые команды для подходящих чатов, свежие сверху."""
+        if cmd == "/unscam":
+            chats = [k.split(":", 1)[1] for k in self.store.keys("scam:")]
+            what = "Чаты с пометкой скама"
+        elif cmd == "/unignore":
+            chats = [k.split(":", 1)[1] for k in self.store.keys("ignore:") + self.store.keys("takeover:")]
+            what = "Чаты, где Claude молчит"
+        else:
+            chats = [k.split(":", 1)[1] for k in self.store.keys("peer:")]
+            what = "Последние чаты"
+        uniq = {int(c) for c in chats if c.lstrip("-").isdigit()}
+        uniq = sorted(uniq, key=lambda c: int(self.store.get(f"last_in:{c}", 0) or 0), reverse=True)[:5]
+        if not uniq:
+            return f"{what}: нет. Команда пишется так: {cmd} <номер чата>."
+        tail = " " if cmd == "/again" else ""
+        lines = [f"{what}. Скопируй нужную команду" + (", допиши, что сказать," if tail else "") + " и отправь:"]
+        for c in uniq:
+            raw = self.store.get(f"peer:{c}")
+            lines.append("")
+            lines.append(who(Peer(**raw)) if raw else f"Чат {c}")
+            lines.append(f"{cmd} {c}{tail}")
+        return "\n".join(lines)
+
     async def on_bot_command(self, from_id: int, text: str, date: int | None = None) -> str | None:
         if from_id != self.owner_id:
             return None  # чужим бот не отвечает
@@ -498,7 +522,7 @@ class Core:
             return self.status_text()
         if cmd in ("/unscam", "/ignore", "/unignore"):
             if not arg.lstrip("-").isdigit():
-                return f"Напиши так: {cmd} <номер чата из сообщения бота>."
+                return self._choose_chat(cmd)
             if cmd == "/unscam":
                 self.store.delete(f"scam:{arg}")
                 self.store.delete(f"risk:{arg}")
@@ -512,8 +536,7 @@ class Core:
             return f"Чат {arg} снова обрабатывается: Claude отвечает там, даже если ты писал сам."
         if cmd == "/again":
             if not arg.lstrip("-").isdigit():
-                return ("Напиши так: /again <номер чата> что дописать. Например:\n"
-                        "/again 123456789 ответь про возраст и опыт")
+                return self._choose_chat(cmd)
             chat = int(arg)
             note = text.split(None, 2)[2].strip() if len(parts) > 2 else ""
             raw = self.store.get(f"peer:{chat}")

@@ -414,7 +414,9 @@ async def t_again():
     r = await core.on_bot_command(OWNER, "/again 999")
     assert "нет свежих" in r, r
     r = await core.on_bot_command(OWNER, "/again")
-    assert "Напиши так" in r
+    assert "/again 777 " in r and "Анна" in r, r
+    r = await core.on_bot_command(OWNER, "/unscam")
+    assert "нет" in r, r
     print("L ok (/again)")
 
 
