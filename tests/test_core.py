@@ -421,10 +421,11 @@ async def t_again():
 
 
 def t_html():
-    from tg_autoreply.core import to_html
+    from tg_autoreply.core import commands_in, to_html
     h = to_html("Скам <b>: a & b\nЕсли это ошибка, сними пометку:\n/unscam 8259002675\n/again 777 \n/status")
-    assert "<pre>/unscam 8259002675</pre>" in h and "<pre>/again 777</pre>" in h, h
-    assert "&lt;b&gt;: a &amp; b" in h and "\n/status" in h and "<pre>/status" not in h, h
+    assert "<code>/unscam 8259002675</code>" in h and "<code>/again 777</code>" in h, h
+    assert "&lt;b&gt;: a &amp; b" in h and "\n/status" in h and "<code>/status" not in h, h
+    assert commands_in("x\n/unscam 1\n/again 2 \n/status\n/unscam 1") == ["/unscam 1", "/again 2"]
     print("M ok (команды блоком кода)")
 
 

@@ -18,7 +18,7 @@ from aiohttp import web
 from telethon import TelegramClient, errors, events, functions, types
 
 from .creds import secret
-from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, short, to_html
+from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, commands_in, short, to_html
 from .store import Store
 
 log = logging.getLogger("tg-autoreply")
@@ -148,10 +148,22 @@ class Bot:
             return {"ok": False, "description": "сеть: " + type(e).__name__}
 
     async def send_owner(self, text: str) -> bool:
-        r = await self.call("sendMessage", {
-            "chat_id": self.owner_id, "text": to_html(short(text, 3800)), "parse_mode": "HTML",
-            "link_preview_options": {"is_disabled": True},
-        })
+        text = short(text, 3800)
+        msg = {"chat_id": self.owner_id, "text": to_html(text), "parse_mode": "HTML",
+               "link_preview_options": {"is_disabled": True}}
+        cmds = commands_in(text)
+        if cmds:
+            # Кнопка copy_text (Bot API 7.11): нажал — команда в буфере. У /again с пробелом в конце,
+            # чтобы сразу дописать, что сказать.
+            msg["reply_markup"] = {"inline_keyboard": [[{
+                "text": "Скопировать " + c,
+                "copy_text": {"text": c + (" " if c.startswith("/again") else "")},
+            }] for c in cmds]}
+        r = await self.call("sendMessage", msg)
+        if not r.get("ok") and cmds:
+            log.warning("bot send with buttons failed: %s", r.get("description"))
+            msg.pop("reply_markup")
+            r = await self.call("sendMessage", msg)
         if not r.get("ok"):
             log.warning("bot send failed: %s", r.get("description"))
         return bool(r.get("ok"))

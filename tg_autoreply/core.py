@@ -111,13 +111,23 @@ COMMAND_LINE = re.compile(r"/[a-z]+ -?\d+(?: .*)?")
 
 
 def to_html(text: str) -> str:
-    """Текст для бота с parse_mode=HTML: строка-команда с номером чата — блоком кода,
-    в Telegram он копируется одним нажатием."""
+    """Текст для бота с parse_mode=HTML: строка-команда с номером чата — моноширинным кодом
+    (на Android копируется нажатием), а под сообщением ещё кнопка copy_text."""
     out = []
     for line in text.split("\n"):
         esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        out.append(f"<pre>{esc.rstrip()}</pre>" if COMMAND_LINE.fullmatch(line.strip()) else esc)
+        out.append(f"<code>{esc.strip()}</code>" if COMMAND_LINE.fullmatch(line.strip()) else esc)
     return "\n".join(out)
+
+
+def commands_in(text: str) -> list[str]:
+    """Команды с номером чата, по строке: для кнопок «скопировать» под сообщением бота."""
+    found = []
+    for line in text.split("\n"):
+        cmd = line.strip()
+        if COMMAND_LINE.fullmatch(cmd) and cmd not in found:
+            found.append(cmd)
+    return found[:8]
 
 
 def who(p: Peer) -> str:
