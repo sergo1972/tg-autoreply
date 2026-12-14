@@ -57,8 +57,9 @@ class FakeBot:
     def __init__(self):
         self.msgs = []
 
-    async def send_owner(self, text):
+    async def send_owner(self, text, buttons=None):
         self.msgs.append(text)
+        self.buttons = buttons
         return True
 
 
@@ -409,8 +410,17 @@ async def t_again():
     r = await core.on_bot_command(OWNER, "/again 777 ответь про возраст")
     assert "Передал Claude" in r, r
     assert len(fire.texts) == n + 1 and "ответь про возраст" in fire.texts[-1]
-    st, d = await core.api_reply(token_from(fire.texts[-1]), "Сергею 26 лет.")
-    assert st == 200, d
+    n_sent = len(tg.sent)
+    st, d = await core.api_reply(token_from(fire.texts[-1]), "Мне 26 лет.")
+    assert st == 200 and d.get("draft"), d
+    assert len(tg.sent) == n_sent, "черновик /again не уходит сам"
+    assert "Черновик" in bot.msgs[-1] and bot.buttons[0][0] == "Отправить", bot.msgs[-1]
+    assert await core.on_bot_callback(999, bot.buttons[0][1]) is None
+    r = await core.on_bot_callback(OWNER, bot.buttons[0][1])
+    assert r == "Отправил." and tg.sent[-1] == (777, "Мне 26 лет."), tg.sent[-1]
+    assert "уже нет" in await core.on_bot_callback(OWNER, bot.buttons[0][1])
+    await outgoing(core, tg, 777, "Мне 26 лет.")  # эхо своего сообщения не включает паузу
+
     r = await core.on_bot_command(OWNER, "/again 999")
     assert "нет свежих" in r, r
     r = await core.on_bot_command(OWNER, "/again")

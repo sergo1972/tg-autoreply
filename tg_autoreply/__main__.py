@@ -147,12 +147,14 @@ class Bot:
         except Exception as e:  # в адресе токен: в лог только тип ошибки
             return {"ok": False, "description": "сеть: " + type(e).__name__}
 
-    async def send_owner(self, text: str) -> bool:
+    async def send_owner(self, text: str, buttons: list[tuple[str, str]] | None = None) -> bool:
         text = short(text, 3800)
         msg = {"chat_id": self.owner_id, "text": to_html(text), "parse_mode": "HTML",
                "link_preview_options": {"is_disabled": True}}
         cmds = commands_in(text)
-        if cmds:
+        if buttons:
+            msg["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in buttons]]}
+        elif cmds:
             # Кнопка copy_text (Bot API 7.11): нажал — команда в буфере. У /again с пробелом в конце,
             # чтобы сразу дописать, что сказать.
             msg["reply_markup"] = {"inline_keyboard": [[{
@@ -160,7 +162,7 @@ class Bot:
                 "copy_text": {"text": c + (" " if c.startswith("/again") else "")},
             }] for c in cmds]}
         r = await self.call("sendMessage", msg)
-        if not r.get("ok") and cmds:
+        if not r.get("ok") and cmds and not buttons:
             log.warning("bot send with buttons failed: %s", r.get("description"))
             msg.pop("reply_markup")
             r = await self.call("sendMessage", msg)
@@ -172,13 +174,29 @@ class Bot:
         offset = 0
         while True:
             r = await self.call("getUpdates", {"offset": offset, "timeout": 50,
-                                                "allowed_updates": ["message"]}, timeout=70)
+                                                "allowed_updates": ["message", "callback_query"]}, timeout=70)
             if not r.get("ok"):
                 log.warning("bot getUpdates failed: %s", r.get("description"))
                 await asyncio.sleep(15)
                 continue
             for u in r.get("result", []):
                 offset = max(offset, u["update_id"] + 1)
+                cq = u.get("callback_query")
+                if cq:
+                    try:
+                        answer = await core.on_bot_callback((cq.get("from") or {}).get("id"), cq.get("data") or "")
+                    except Exception:
+                        log.exception("bot callback failed")
+                        answer = "Ошибка, смотри журнал сервиса."
+                    await self.call("answerCallbackQuery", {"callback_query_id": cq["id"]})
+                    m = cq.get("message") or {}
+                    if answer and m.get("message_id"):
+                        # убрать кнопки, чтобы черновик не отправить дважды
+                        await self.call("editMessageReplyMarkup", {"chat_id": self.owner_id,
+                                                                    "message_id": m["message_id"]})
+                    if answer:
+                        await self.send_owner(answer)
+                    continue
                 m = u.get("message") or {}
                 frm = (m.get("from") or {}).get("id")
                 chat = (m.get("chat") or {})

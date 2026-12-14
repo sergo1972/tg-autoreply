@@ -157,7 +157,7 @@ class Core:
         self.cfg = cfg
         self.store = store
         self.tg = tg          # send(chat, text) -> id; history(chat, n) -> [HistItem]; set_offline()
-        self.bot = bot        # send_owner(text) -> bool
+        self.bot = bot        # send_owner(text, buttons=None) -> bool
         self.fire = fire      # async (text) -> FireResult
         self.owner_id = owner_id
         self.clock = clock
@@ -313,12 +313,13 @@ class Core:
             return  # правка после нашего ответа: новый тред Claude ради неё не нужен
         history = await self.tg.history(chat, self.cfg.history_limit)
         score, reasons = rules.score(self.store.get(f"risk:{chat}", []) or [])
-        token = self.make_token(chat, last)
+        token = self.make_token(chat, last, kind="a" if note else "r")
         text = self.format_event(chat, peer, history, last, prev_fired, score, reasons, token, edited)
         if note:
-            text = ("Сергей просит дописать ответ в этом чате (команда /again). Прошлый автоответ уже "
-                    "ушёл, можно отправить ещё один ответ собеседнику. Что просит Сергей: "
-                    + short(note, 1000) + "\n\n" + text)
+            text = ("Сергей просит написать в этот чат от его имени (команда /again). Это не автоответ: "
+                    "пиши от первого лица, как сам Сергей, без пометок и без «в дополнение к…». "
+                    "Через /reply текст уйдёт Сергею черновиком, отправит он сам кнопкой. "
+                    "Что просит Сергей: " + short(note, 1000) + "\n\n" + text)
         self.store.put(f"fired:{chat}", last, LAST_IN_TTL)
         res = await self.fire(text)
         if res.ok:
@@ -406,9 +407,10 @@ class Core:
 
     async def api_reply(self, token, text) -> tuple[int, dict]:
         t = self.read_token(token)
-        if not t or t.get("k") != "r":
+        if not t or t.get("k") not in ("r", "a"):
             return 403, {"ok": False, "error": "bad_token"}
         chat, mid = int(t["c"]), int(t["m"])
+        draft = t.get("k") == "a"
         text = str(text or "").strip()
         if text.startswith(MARKER):
             text = text[len(MARKER):].lstrip(" \n\t.:,—-")
@@ -419,6 +421,8 @@ class Core:
         why = rules.blocked_reason(text)
         if why:
             return 422, {"ok": False, "error": "blocked_content", "why": why}
+        if draft:
+            return await self._save_draft(chat, mid, text)
         if self.store.get(f"scam:{chat}"):
             return 409, {"ok": False, "error": "scam"}
         if self.store.get("paused"):
@@ -476,7 +480,7 @@ class Core:
 
     async def api_flag(self, token, reason) -> tuple[int, dict]:
         t = self.read_token(token)
-        if not t or t.get("k") != "r":
+        if not t or t.get("k") not in ("r", "a"):
             return 403, {"ok": False, "error": "bad_token"}
         reason = short(str(reason or "").strip(), 1000)
         if not reason:
@@ -486,6 +490,39 @@ class Core:
             return 200, {"ok": True, "already": True}
         await self.mark_scam(chat, "Claude считает это скамом: " + reason, [])
         return 200, {"ok": True}
+
+    # ---------- /again: черновик от имени Сергея, уходит только по его кнопке ----------
+
+    async def _save_draft(self, chat: int, mid: int, text: str) -> tuple[int, dict]:
+        did = int(self.store.get("draft_seq", 0) or 0) + 1
+        self.store.put("draft_seq", did)
+        self.store.put(f"draft:{did}", {"c": chat, "m": mid, "t": text}, TOKEN_TTL)
+        raw = self.store.get(f"peer:{chat}")
+        to = who(Peer(**raw)) if raw else f"чат {chat}"
+        await self.bot.send_owner(f"Черновик для {to}. Уйдёт от тебя без пометки «Автоответ», "
+                                  f"только если нажмёшь «Отправить»:\n\n{text}",
+                                  buttons=[("Отправить", f"send:{did}"), ("Не отправлять", f"drop:{did}")])
+        return 200, {"ok": True, "draft": did}
+
+    async def on_bot_callback(self, from_id: int, data: str) -> str | None:
+        if from_id != self.owner_id:
+            return None
+        action, _, did = (data or "").partition(":")
+        d = self.store.get(f"draft:{did}") if did.isdigit() else None
+        if not d:
+            return "Этого черновика уже нет: отправлен, отменён или старше суток."
+        self.store.delete(f"draft:{did}")
+        if action != "send":
+            return "Черновик не отправляю."
+        chat = int(d["c"])
+        try:
+            sent_id = await self.tg.send(chat, d["t"])
+        except TgSendError as e:
+            return f"Telegram не дал отправить: {e.code}."
+        self.sent_ids.add(sent_id)
+        self.store.put(f"replied:{chat}:{int(d['m'])}", 1, TOKEN_TTL)
+        self.store.event("reply", chat)
+        return "Отправил."
 
     # ---------- команды Сергея в чате с ботом ----------
 
@@ -561,7 +598,7 @@ class Core:
             self.store.delete(f"replied:{chat}:{last}")
             ok = await self._wake_claude(chat, Peer(**raw), False,
                                          note=note or "дополни прошлый ответ по сути вопросов собеседника")
-            return (f"Передал Claude: дописать ответ в чате {chat}. Ответ придёт в чат через 1–2 минуты."
+            return (f"Передал Claude. Через 1–2 минуты пришлю сюда черновик, отправишь кнопкой."
                     if ok else "Не смог передать Claude, повторю сам через 5 минут.")
         if cmd == "/test":
             token = self.make_token(self.owner_id, 0, kind="t", ttl=TEST_TOKEN_TTL)
