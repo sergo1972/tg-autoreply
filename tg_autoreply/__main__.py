@@ -386,7 +386,7 @@ async def main() -> int:
     bot.username = (me_bot.get("result") or {}).get("username")
     await bot.call("deleteWebhook", {"drop_pending_updates": False})
     await bot.call("setMyCommands", {"commands": [
-        {"command": "status", "description": "Состояние автоответов; /status @имя — что с чатом"},
+        {"command": "status", "description": "Состояние автоответов; /status @имя — скам или нет"},
         {"command": "pause", "description": "Пауза: Claude не отвечает"},
         {"command": "resume", "description": "Снять паузу"},
         {"command": "test", "description": "Проверить связь с Claude"},
