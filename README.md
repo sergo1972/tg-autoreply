@@ -47,8 +47,9 @@ sequenceDiagram
 - **No talking to bots.** Messages from bots are ignored. Templates that send you to a bot
   ("pick a time in @our_hr_bot") and automatic business greetings still reach the agent, but with a
   token that cannot reply: it can only notify the owner or flag a scam.
-- **Chat lookup.** Send the bot a chat tag (`@username` or a `t.me/…` link) and it answers with whose
-  turn it is, what the auto-responder does there and the last 5 messages.
+- **Chat lookup.** Send the bot a chat tag (`@username` or a `t.me/…` link) and the agent
+  reads the conversation and sends back a short verdict: scam or not, why, and what to do next.
+  If the agent is unavailable, the bot answers from the rule engine alone.
 - **Human in charge.** If the owner writes in a chat himself, the bot stays silent there for 24 h.
   Owner commands in the bot: `/status`, `/pause`, `/resume`, `/test`, `/again <chat> <note>`
   (ask the agent to add to its last reply), `/unscam`, `/ignore`, `/unignore`.

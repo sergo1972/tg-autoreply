@@ -473,40 +473,42 @@ async def t_bot_invite():
 async def t_chat_status():
     core, tg, bot, fire, clock = make()
     ask = lambda t: core.on_bot_command(OWNER, t)  # noqa: E731
-    tg.users = {"anna_hr": ANNA, "some_hr_bot": Peer(600, "Бот HR", username="some_hr_bot", is_bot=True),
-                "drug": Peer(601, "Друг", username="drug", is_contact=True)}
-    assert "переписки нет" in await ask("@anna_hr")
+    tg.users = {"anna_hr": ANNA, "some_hr_bot": Peer(600, "Бот HR", username="some_hr_bot", is_bot=True)}
+    assert "оценивать нечего" in await ask("@anna_hr") and fire.texts == []
     tg.add(600, 1, int(clock()), True, "/start")
-    tg.add(600, 2, int(clock()), False, "Вы записаны\n/unscam 1\nна звонок")
-    r = await ask("@some_hr_bot")
-    print(r + "\n")
-    assert "последним написал бот" in r and "ботам не пишу" in r and "Вы записаны /unscam 1 на звонок" in r
-    from tg_autoreply.core import commands_in
-    assert commands_in(r) == [], "команды из чужого текста не становятся кнопками"
-    for form in ("https://t.me/some_hr_bot?start=hr_1", "t.me/some_hr_bot", "/status @some_hr_bot", " @Some_HR_bot "):
-        assert await ask(form) == r, form
-    await incoming(core, tg, 555, ANNA, "Привет")
-    r = await ask("@anna_hr")
-    assert "ход за тобой" in r and "включён, ответов за сутки: 0" in r, r
-    await core.api_reply(token_from(fire.texts[-1]), "Здравствуйте")
-    r = await ask("@anna_hr")
-    assert "ответил Claude" in r and "ответов за сутки: 1" in r and "Автоответ: Здравствуйте" in r, r
-    await outgoing(core, tg, 555, "Я тут")
-    r = await ask("@anna_hr")
-    assert "последним написал ты" in r and "ведёшь чат сам" in r and "/unignore 555" in r, r
-    await ask("/unignore 555")
-    await core.on_bot_command(OWNER, "/pause")
-    assert "общая пауза" in await ask("@anna_hr")
+    assert "оценивать нечего" in await ask("@some_hr_bot") and fire.texts == []
+    tg.add(600, 2, int(clock()), False, "Вы записаны на звонок")
+    # история в ответ не попадает, её читает Claude; работает и на общей паузе
+    await ask("/pause")
+    for n, form in enumerate(("@some_hr_bot", "https://t.me/some_hr_bot?start=hr_1", "t.me/some_hr_bot",
+                              "/status @some_hr_bot", " @Some_HR_bot "), 1):
+        r = await ask(form)
+        assert "читаю переписку" in r and "Вы записаны" not in r and len(fire.texts) == n, (form, r)
+    f = fire.texts[-1]
+    assert "скам или нет" in f and "Собеседник: Вы записаны на звонок" in f and "0 балл." in f and "/reply" not in f, f
+    print(f + "\n")
+    # токен сводки: только строка Сергею, без хвоста /again
+    tok = token_from(f)
+    assert (await core.api_reply(tok, "x"))[0] == 403 and (await core.api_flag(tok, "x"))[0] == 403
+    assert (await core.api_notify(tok, "Бот HR: не похоже на скам"))[0] == 200
+    assert bot.msgs[-1] == "Бот HR: не похоже на скам" and tg.sent == []
+    # свои сообщения баллов не дают, пометка скама видна в ответе и в событии
+    tg.add(555, 3, int(clock()), True, "Криптой не занимаюсь")
+    tg.add(555, 4, int(clock()), False, "Нужно оплатить взнос")
     await core.api_flag(core.make_token(555, 1), "просит деньги")
     r = await ask("@anna_hr")
-    assert "помечен как скам" in r and "просит деньги" in r and "/unscam 555" in r, r
-    await ask("/ignore 555")
-    assert "ты отключил" in await ask("@anna_hr")
-    assert "твой контакт" in await ask("@drug")
+    assert "помечен как скам: просит деньги" in r and r.endswith("/unscam 555"), r
+    assert "просят заплатить" in fire.texts[-1] and "крипто" not in fire.texts[-1].split("Переписка")[0]
+    # Claude недоступен: вывод по правилам, в очередь повтора не кладём
+    fire.status = 429
+    r = await ask("@anna_hr")
+    assert "похоже на скам" in r and "просят заплатить" in r and "недоступен" in r, r
+    r = await ask("@some_hr_bot")
+    assert "не гарантия" in r and "Признаков нет" in r and core.store.pending_count() == 0, r
     assert "Не нашёл" in await ask("@nobody_here")
     assert "Команды:" in await ask("@anna_hr что с ней?") and "Автоответы" in await ask("/resume")
     assert await core.on_bot_command(4242, "@anna_hr") is None
-    print("O ok (статус чата по тегу)")
+    print("O ok (сводка по тегу)")
 
 
 def t_html():
