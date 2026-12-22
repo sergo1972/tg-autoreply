@@ -69,6 +69,7 @@ class HistItem:
     date: int
     out: bool
     body: str
+    auto: bool = False  # Telegram сам отправил: приветствие или «нет на месте» бизнес-аккаунта
 
 
 @dataclass
@@ -106,6 +107,11 @@ class _Pending:
     peer: Peer | None = None
     edited: bool = False
 
+
+# Приглашение в бота: t.me/xxx_bot, tg://resolve?domain=xxx_bot или @xxx_bot
+BOT_LINK = re.compile(r"(?:(?:t|telegram)\.me/|domain=|(?<![\w.])@)([a-z0-9_]{2,29}bot)(?![a-z0-9_])", re.I)
+# Сергей прислал боту тег чата: @имя, t.me/имя
+CHAT_TAG = re.compile(r"(?:@|(?:https?://)?(?:t|telegram)\.me/)([a-z][a-z0-9_]{3,31})/?(?:\?\S*)?", re.I)
 
 COMMAND_LINE = re.compile(r"/[a-z]+ -?\d+(?: .*)?")
 
@@ -156,7 +162,8 @@ class Core:
     def __init__(self, cfg: Config, store, tg, bot, fire, owner_id: int, clock=time.time):
         self.cfg = cfg
         self.store = store
-        self.tg = tg          # send(chat, text) -> id; history(chat, n) -> [HistItem]; set_offline()
+        # send(chat, text) -> id; history(chat, n) -> [HistItem]; set_offline(); find(username) -> Peer | None
+        self.tg = tg
         self.bot = bot        # send_owner(text, buttons=None) -> bool
         self.fire = fire      # async (text) -> FireResult
         self.owner_id = owner_id
@@ -239,9 +246,9 @@ class Core:
         link = f", t.me/{p.username}" if p.username else ""
         return f"Похоже на скам: {who(p)}{link}."
 
-    async def mark_scam(self, chat: int, headline: str, reasons: list[str]) -> None:
+    async def mark_scam(self, chat: int, headline: str, reasons: list[str], note: str = "") -> None:
         self._cancel(chat)
-        self.store.put(f"scam:{chat}", {"reasons": reasons, "at": int(self.clock())}, SCAM_TTL)
+        self.store.put(f"scam:{chat}", {"reasons": reasons or ([note] if note else []), "at": int(self.clock())}, SCAM_TTL)
         self.store.event("scam", chat)
         lines = [headline]
         if reasons:
@@ -313,8 +320,12 @@ class Core:
             return  # правка после нашего ответа: новый тред Claude ради неё не нужен
         history = await self.tg.history(chat, self.cfg.history_limit)
         score, reasons = rules.score(self.store.get(f"risk:{chat}", []) or [])
-        token = self.make_token(chat, last, kind="a" if note else "r")
-        text = self.format_event(chat, peer, history, last, prev_fired, score, reasons, token, edited)
+        # Шаблон с приглашением в бота или автосообщение: отвечать некому. Claude читает его
+        # (скам, строка Сергею), но токен вида «n» не даёт написать собеседнику.
+        silent = not note and any(h.auto or BOT_LINK.search(h.body) for h in history
+                                  if not h.out and (h.msg_id > prev_fired or h.msg_id >= last))
+        token = self.make_token(chat, last, kind="a" if note else "n" if silent else "r")
+        text = self.format_event(chat, peer, history, last, prev_fired, score, reasons, token, edited, silent)
         if note:
             text = ("Сергей просит написать в этот чат от его имени (команда /again). Это не автоответ: "
                     "пиши от первого лица, как сам Сергей, без пометок и без «в дополнение к…». "
@@ -351,7 +362,7 @@ class Core:
         return True
 
     def format_event(self, chat, peer: Peer, history: list[HistItem], last: int, prev_fired: int,
-                     score: int, reasons: list[str], token: str, edited: bool) -> str:
+                     score: int, reasons: list[str], token: str, edited: bool, silent: bool = False) -> str:
         extra = ["нет в контактах" if not peer.is_contact else "в контактах"]
         if peer.premium:
             extra.append("Premium")
@@ -363,7 +374,11 @@ class Core:
             f"От: {who(peer)}, user_id {peer.id}{link}; " + ", ".join(extra),
             f"Чат {chat}, последнее входящее {last}" + (f", {fmt_time(history[0].date)} (UTC+7)" if history else ""),
             f"Токен для ответа (24 часа): {token}",
-            f"Ответить собеседнику: POST {base}/reply {{\"token\", \"text\"}}; строка Сергею: "
+            ("Собеседнику НЕ отвечать, /reply закрыт: это приглашение в бота или автоматическое сообщение. "
+             "Если это скам — /flag, иначе одна строка Сергею через /notify: что просят и ссылка. Строка Сергею: "
+             if silent else
+             f"Ответить собеседнику: POST {base}/reply {{\"token\", \"text\"}}; строка Сергею: ")
+            +
             f"POST {base}/notify {{\"token\", \"text\"}}; скам: POST {base}/flag {{\"token\", \"reason\"}}",
         ]
         if score >= rules.SUSPECT_AT:
@@ -407,6 +422,8 @@ class Core:
 
     async def api_reply(self, token, text) -> tuple[int, dict]:
         t = self.read_token(token)
+        if t and t.get("k") == "n":
+            return 409, {"ok": False, "error": "bot_invite"}
         if not t or t.get("k") not in ("r", "a"):
             return 403, {"ok": False, "error": "bad_token"}
         chat, mid = int(t["c"]), int(t["m"])
@@ -473,14 +490,14 @@ class Core:
         text = str(text or "").strip()
         if not text:
             return 400, {"ok": False, "error": "empty_text"}
-        if t.get("k") == "r":
+        if t.get("k") in ("r", "n"):
             text = short(text, MAX_TEXT - 80) + f"\n\nДописать ответ: скопируй, добавь, что сказать, и отправь\n/again {int(t['c'])} "
         ok = await self.bot.send_owner(short(text, MAX_TEXT))
         return (200, {"ok": True}) if ok else (502, {"ok": False, "error": "telegram"})
 
     async def api_flag(self, token, reason) -> tuple[int, dict]:
         t = self.read_token(token)
-        if not t or t.get("k") not in ("r", "a"):
+        if not t or t.get("k") not in ("r", "a", "n"):
             return 403, {"ok": False, "error": "bad_token"}
         reason = short(str(reason or "").strip(), 1000)
         if not reason:
@@ -488,7 +505,7 @@ class Core:
         chat = int(t["c"])
         if self.store.get(f"scam:{chat}"):
             return 200, {"ok": True, "already": True}
-        await self.mark_scam(chat, "Claude считает это скамом: " + reason, [])
+        await self.mark_scam(chat, "Claude считает это скамом: " + reason, [], note=reason)
         return 200, {"ok": True}
 
     # ---------- /again: черновик от имени Сергея, уходит только по его кнопке ----------
@@ -565,6 +582,9 @@ class Core:
         if cmd == "/resume":
             self.store.delete("paused")
             return "Автоответы снова включены."
+        tag = CHAT_TAG.fullmatch(arg if cmd == "/status" else text)
+        if tag:
+            return await self.chat_status(tag.group(1))
         if cmd == "/status":
             return self.status_text()
         if cmd in ("/unscam", "/ignore", "/unignore"):
@@ -614,10 +634,67 @@ class Core:
             return ("Отправил Claude тест. Ответ придёт сюда через минуту-две."
                     if res.ok else f"Claude не принял тест: {res.status}.")
         return ("Я передаю Claude новые сообщения из твоей лички (кроме контактов). Он отвечает с "
-                f"пометкой «{MARKER}», скаму не отвечает, а тебе пишет сюда.\n\n"
+                f"пометкой «{MARKER}», скаму и ботам не отвечает, а тебе пишет сюда.\n\n"
+                "Что с чатом: пришли его тег, например @username или t.me/username.\n\n"
                 "Команды: /status — состояние, /pause — пауза, /resume — снять паузу, /test — проверить "
                 "связь с Claude, /unscam <чат> — снять пометку скама, /ignore <чат> — Claude не отвечает "
                 "в этом чате, /unignore <чат> — вернуть.")
+
+    async def chat_status(self, username: str) -> str:
+        """Ответ на тег чата: чей ход, что делает автоответчик и последние сообщения."""
+        try:
+            peer = await self.tg.find(username)
+            if peer is None:
+                return f"Не нашёл личный чат @{username}: такого имени нет, либо это группа или канал."
+            chat = peer.id
+            if chat in SERVICE_IDS:
+                return "Это служебный чат Telegram, его не показываю."
+            history = await self.tg.history(chat, 5)
+        except TgSendError as e:
+            return f"Telegram не дал посмотреть @{username}: {e.code}" + (f" ({e.detail})." if e.detail else ".")
+        lines = [who(peer) + (" — бот" if peer.is_bot else "")]
+        if not history:
+            lines.append("Статус: переписки нет.")
+        else:
+            h = history[0]
+            if not h.out:
+                turn = "последним написал бот" if peer.is_bot else "последним написал собеседник, ход за тобой"
+            elif h.body.startswith(MARKER):
+                turn = "последним ответил Claude (автоответ), ждём собеседника"
+            else:
+                turn = "последним написал ты, ждём " + ("бота" if peer.is_bot else "собеседника")
+            lines.append(f"Статус: {turn} ({fmt_time(h.date)}).")
+        lines += self._mode_lines(chat, peer)
+        if history:
+            lines += ["", "Последние сообщения:"]
+            for h in reversed(history):
+                auto = h.out and h.body.startswith(MARKER)
+                author = "Автоответ" if auto else "Ты" if h.out else "Бот" if peer.is_bot else "Собеседник"
+                body = " ".join((h.body[len(MARKER):] if auto else h.body).split())
+                lines.append(f"[{fmt_time(h.date)}] {author}: {short(body, 300)}")
+        return "\n".join(lines)
+
+    def _mode_lines(self, chat: int, peer: Peer) -> list[str]:
+        """Что автоответчик делает в этом чате; порядок проверок как в on_incoming."""
+        if peer.is_bot:
+            return ["Автоответчик: ботам не пишу."]
+        if peer.is_contact and not self.cfg.reply_to_contacts:
+            return ["Автоответчик: молчу, это твой контакт."]
+        if self.store.get(f"ignore:{chat}"):
+            return ["Автоответчик: молчу, ты отключил этот чат. Вернуть:", f"/unignore {chat}"]
+        scam = self.store.get(f"scam:{chat}")
+        if scam:
+            why = "; ".join(scam.get("reasons") or [])
+            return [f"Автоответчик: помечен как скам {fmt_time(scam['at'])}, молчу." + (f" Причина: {why}" if why else ""),
+                    "Снять пометку:", f"/unscam {chat}"]
+        if self.store.get("paused"):
+            return ["Автоответчик: общая пауза, включить: /resume"]
+        taken = self.store.get(f"takeover:{chat}")
+        if taken:
+            return [f"Автоответчик: ты ведёшь чат сам, молчу до {fmt_time(taken + TAKEOVER_TTL)}. Вернуть раньше:",
+                    f"/unignore {chat}"]
+        n = self.store.count("reply", int(self.clock()) - 24 * 3600, chat)
+        return [f"Автоответчик: включён, ответов за сутки: {n}."]
 
     def status_text(self) -> str:
         now = int(self.clock())
