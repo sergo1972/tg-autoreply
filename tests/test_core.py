@@ -34,6 +34,7 @@ class FakeTg:
         self.next_id = 5000
         self.fail = None
         self.offline_calls = 0
+        self.users = {}      # username -> Peer
 
     def add(self, chat, msg_id, date, out, body):
         self.chats.setdefault(chat, []).append(HistItem(msg_id, date, out, body))
@@ -48,6 +49,9 @@ class FakeTg:
 
     async def history(self, chat, limit):
         return list(reversed(self.chats.get(chat, [])))[:limit]
+
+    async def find(self, username):
+        return self.users.get(username.lower())
 
     async def set_offline(self):
         self.offline_calls += 1
@@ -430,6 +434,81 @@ async def t_again():
     print("L ok (/again)")
 
 
+async def t_bot_invite():
+    # шаблон «пройдите отбор в нашем боте»: Claude видит, но ответить собеседнику не может
+    core, tg, bot, fire, clock = make()
+    for i, text in enumerate(("Выберите время в нашем боте: https://t.me/some_hr_bot?start=hr_1",
+                              "Пройдите анкету — @SomeHrBot", "Жмите\nСкрытые ссылки и кнопки: tg://resolve?domain=x_bot")):
+        await incoming(core, tg, 1100 + i, Peer(1100 + i, "HR"), text)
+        assert "НЕ отвечать" in fire.texts[-1] and "/reply {" not in fire.texts[-1], fire.texts[-1]
+        tok = token_from(fire.texts[-1])
+        st, d = await core.api_reply(tok, "Здравствуйте")
+        assert st == 409 and d["error"] == "bot_invite" and tg.sent == []
+    assert (await core.api_notify(tok, "Зовут в бота"))[0] == 200 and "/again 1102" in bot.msgs[-1]
+    # ссылка в первом сообщении пачки, следом обычный текст — тоже молчим
+    p = Peer(1110, "HR")
+    await incoming(core, tg, 1110, p, "Отбор тут: t.me/some_hr_bot", flush=False)
+    await incoming(core, tg, 1110, p, "Ждём вас!")
+    assert "НЕ отвечать" in fire.texts[-1]
+    # дальше человек пишет сам — отвечаем как обычно
+    await incoming(core, tg, 1110, p, "Сколько вам лет?")
+    assert (await core.api_reply(token_from(fire.texts[-1]), "26"))[0] == 200
+    # /again после приглашения работает: это черновик Сергея
+    await core.on_bot_command(OWNER, "/again 1100 спроси компанию")
+    assert (await core.api_reply(token_from(fire.texts[-1]), "Какая компания?"))[1].get("draft")
+    # почта и слова на bot — не приглашение
+    for i, text in enumerate(("Пишите на hr@robot.ru", "Делаем @bottega и t.me/robotics")):
+        await incoming(core, tg, 1120 + i, Peer(1120 + i, "HR"), text)
+        assert "НЕ отвечать" not in fire.texts[-1], text
+    # скам по приглашению в бота по-прежнему помечается
+    assert (await core.api_flag(tok, "анкета в боте"))[0] == 200 and core.store.get("scam:1102")
+    # автоприветствие бизнес-аккаунта
+    tg.chats[1130] = [HistItem(9000, 0, False, "Мы скоро ответим", auto=True)]
+    await core.on_incoming(InMsg(1130, 9000, 0, Peer(1130, "Офис"), "Мы скоро ответим"))
+    core.pending[1130].handle.cancel(); await core.flush(1130)
+    assert "НЕ отвечать" in fire.texts[-1]
+    print("N ok (приглашения в бота)")
+
+
+async def t_chat_status():
+    core, tg, bot, fire, clock = make()
+    ask = lambda t: core.on_bot_command(OWNER, t)  # noqa: E731
+    tg.users = {"anna_hr": ANNA, "some_hr_bot": Peer(600, "Бот HR", username="some_hr_bot", is_bot=True),
+                "drug": Peer(601, "Друг", username="drug", is_contact=True)}
+    assert "переписки нет" in await ask("@anna_hr")
+    tg.add(600, 1, int(clock()), True, "/start")
+    tg.add(600, 2, int(clock()), False, "Вы записаны\n/unscam 1\nна звонок")
+    r = await ask("@some_hr_bot")
+    print(r + "\n")
+    assert "последним написал бот" in r and "ботам не пишу" in r and "Вы записаны /unscam 1 на звонок" in r
+    from tg_autoreply.core import commands_in
+    assert commands_in(r) == [], "команды из чужого текста не становятся кнопками"
+    for form in ("https://t.me/some_hr_bot?start=hr_1", "t.me/some_hr_bot", "/status @some_hr_bot", " @Some_HR_bot "):
+        assert await ask(form) == r, form
+    await incoming(core, tg, 555, ANNA, "Привет")
+    r = await ask("@anna_hr")
+    assert "ход за тобой" in r and "включён, ответов за сутки: 0" in r, r
+    await core.api_reply(token_from(fire.texts[-1]), "Здравствуйте")
+    r = await ask("@anna_hr")
+    assert "ответил Claude" in r and "ответов за сутки: 1" in r and "Автоответ: Здравствуйте" in r, r
+    await outgoing(core, tg, 555, "Я тут")
+    r = await ask("@anna_hr")
+    assert "последним написал ты" in r and "ведёшь чат сам" in r and "/unignore 555" in r, r
+    await ask("/unignore 555")
+    await core.on_bot_command(OWNER, "/pause")
+    assert "общая пауза" in await ask("@anna_hr")
+    await core.api_flag(core.make_token(555, 1), "просит деньги")
+    r = await ask("@anna_hr")
+    assert "помечен как скам" in r and "просит деньги" in r and "/unscam 555" in r, r
+    await ask("/ignore 555")
+    assert "ты отключил" in await ask("@anna_hr")
+    assert "твой контакт" in await ask("@drug")
+    assert "Не нашёл" in await ask("@nobody_here")
+    assert "Команды:" in await ask("@anna_hr что с ней?") and "Автоответы" in await ask("/resume")
+    assert await core.on_bot_command(4242, "@anna_hr") is None
+    print("O ok (статус чата по тегу)")
+
+
 def t_html():
     from tg_autoreply.core import commands_in, to_html
     h = to_html("Скам <b>: a & b\nЕсли это ошибка, сними пометку:\n/unscam 8259002675\n/again 777 \n/status")
@@ -443,7 +522,7 @@ async def main():
     t_rules_parity()
     t_html()
     for t in (t_basic, t_newer_and_takeover, t_filters, t_fire_fail_and_retry, t_commands, t_tokens,
-              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again):
+              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again, t_bot_invite, t_chat_status):
         await t()
     print("ALL OK")
 
