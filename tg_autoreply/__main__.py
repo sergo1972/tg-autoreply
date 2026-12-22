@@ -123,8 +123,21 @@ class TelethonTg:
             if isinstance(m, types.MessageService):
                 continue
             body = describe(m) or "[стикер или служебное]"
-            items.append(HistItem(m.id, int(m.date.timestamp()), bool(m.out), body))
+            items.append(HistItem(m.id, int(m.date.timestamp()), bool(m.out), body,
+                                  auto=bool(getattr(m, "offline", False))))
         return items
+
+    async def find(self, username: str) -> Peer | None:
+        """Человек или бот по @имени; None — имени нет или это группа/канал."""
+        try:
+            user = await self.client.get_entity(username)
+        except errors.FloodWaitError as e:
+            raise TgSendError("FloodWaitError", f"{e.seconds}s")
+        except (ValueError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError):
+            return None
+        except errors.RPCError as e:
+            raise TgSendError(type(e).__name__, str(e)[:200])
+        return peer_of(user) if isinstance(user, types.User) else None
 
     async def set_offline(self) -> None:
         await self.client(functions.account.UpdateStatusRequest(offline=True))
@@ -373,7 +386,7 @@ async def main() -> int:
     bot.username = (me_bot.get("result") or {}).get("username")
     await bot.call("deleteWebhook", {"drop_pending_updates": False})
     await bot.call("setMyCommands", {"commands": [
-        {"command": "status", "description": "Состояние автоответов"},
+        {"command": "status", "description": "Состояние автоответов; /status @имя — что с чатом"},
         {"command": "pause", "description": "Пауза: Claude не отвечает"},
         {"command": "resume", "description": "Снять паузу"},
         {"command": "test", "description": "Проверить связь с Claude"},
