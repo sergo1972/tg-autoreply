@@ -323,6 +323,7 @@ async def main() -> int:
         reply_to_contacts=os.environ.get("REPLY_TO_CONTACTS", "0") == "1",
         max_replies_per_chat_day=int(os.environ.get("MAX_REPLIES_PER_CHAT_DAY", "5")),
         max_replies_per_hour=int(os.environ.get("MAX_REPLIES_PER_HOUR", "20")),
+        takeover_hours=float(os.environ.get("TAKEOVER_HOURS", "3")),
         token_key=token_key,
         fire_configured=bool(fire_url and fire_token),
     )

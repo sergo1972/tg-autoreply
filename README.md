@@ -50,7 +50,8 @@ sequenceDiagram
 - **Chat lookup.** Send the bot a chat tag (`@username` or a `t.me/…` link) and the agent
   reads the conversation and sends back a short verdict: scam or not, why, and what to do next.
   If the agent is unavailable, the bot answers from the rule engine alone.
-- **Human in charge.** If the owner writes in a chat himself, the bot stays silent there for 24 h.
+- **Human in charge.** If the owner writes in a chat himself, the bot stays silent there for 3 h
+  after his last message (`TAKEOVER_HOURS`).
   Owner commands in the bot: `/status`, `/pause`, `/resume`, `/test`, `/again <chat> <note>`
   (ask the agent to add to its last reply), `/unscam`, `/ignore`, `/unignore`.
 - **Resilience.** Events that fail to reach the agent are queued in SQLite and retried.

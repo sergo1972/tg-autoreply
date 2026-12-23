@@ -169,9 +169,29 @@ async def t_newer_and_takeover():
     n = len(fire.texts)
     await incoming(core, tg, 555, ANNA, "Хорошо")
     assert len(fire.texts) == n
-    clock.t += 24 * 3600 + 5  # через сутки Claude снова отвечает
+    clock.t += 2 * 3600
+    await outgoing(core, tg, 555, "До связи")  # пауза считается от последнего сообщения Сергея
+    clock.t += 2 * 3600
+    await incoming(core, tg, 555, ANNA, "Спасибо")
+    assert len(fire.texts) == n
+    clock.t += 3600 + 5  # три часа после последнего сообщения: Claude снова отвечает
     await incoming(core, tg, 555, ANNA, "Вы тут?")
     assert len(fire.texts) == n + 1
+    st, d = await core.api_reply(token_from(fire.texts[-1]), "Да, на связи")
+    assert st == 200, d
+    # TAKEOVER_HOURS=24 возвращает прежнее поведение
+    core24, tg24, _, fire24, clock24 = make(takeover_hours=24)
+    await incoming(core24, tg24, 555, ANNA, "Привет")
+    await outgoing(core24, tg24, 555, "Какие условия?")
+    clock24.t += 8 * 3600
+    await incoming(core24, tg24, 555, ANNA, "Вам подходят условия?")
+    assert len(fire24.texts) == 1
+    # 0 — без паузы (а не пауза навсегда)
+    core0, tg0, _, fire0, _ = make(takeover_hours=0)
+    await incoming(core0, tg0, 555, ANNA, "Привет")
+    await outgoing(core0, tg0, 555, "Какие условия?")
+    await incoming(core0, tg0, 555, ANNA, "Вам подходят условия?")
+    assert len(fire0.texts) == 2
     print("4 takeover ok")
 
     # первое сообщение Сергея незнакомому паузу не ставит
