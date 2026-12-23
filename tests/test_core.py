@@ -169,12 +169,12 @@ async def t_newer_and_takeover():
     n = len(fire.texts)
     await incoming(core, tg, 555, ANNA, "Хорошо")
     assert len(fire.texts) == n
-    clock.t += 2 * 3600
+    clock.t += 40 * 60
     await outgoing(core, tg, 555, "До связи")  # пауза считается от последнего сообщения Сергея
-    clock.t += 2 * 3600
+    clock.t += 40 * 60
     await incoming(core, tg, 555, ANNA, "Спасибо")
     assert len(fire.texts) == n
-    clock.t += 3600 + 5  # три часа после последнего сообщения: Claude снова отвечает
+    clock.t += 20 * 60 + 5  # час после последнего сообщения: Claude снова отвечает
     await incoming(core, tg, 555, ANNA, "Вы тут?")
     assert len(fire.texts) == n + 1
     st, d = await core.api_reply(token_from(fire.texts[-1]), "Да, на связи")
