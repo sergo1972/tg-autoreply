@@ -10,7 +10,8 @@
 5. Строки Сергею (созвон, деньги, скам) Claude шлёт через POST /notify, их доставляет бот.
 
 Если Сергей сам ответил собеседнику, который писал за последние сутки, Claude молчит
-в этом чате сутки. Первое сообщение Сергея незнакомому паузу не включает.
+в этом чате TAKEOVER_HOURS часов (по умолчанию 1) после его последнего сообщения.
+Первое сообщение Сергея незнакомому паузу не включает.
 """
 from __future__ import annotations
 
@@ -32,7 +33,6 @@ log = logging.getLogger("tg-autoreply")
 MARKER = "Автоответ (Сергей не на связи)"
 TOKEN_TTL = 24 * 3600       # сколько живёт токен ответа
 TEST_TOKEN_TTL = 3600
-TAKEOVER_TTL = 24 * 3600    # Сергей ответил сам — Claude молчит в чате сутки
 LAST_IN_TTL = 24 * 3600
 SCAM_TTL = 180 * 24 * 3600
 RISK_TTL = 30 * 24 * 3600
@@ -97,6 +97,9 @@ class Config:
     reply_to_contacts: bool = False
     max_replies_per_chat_day: int = 5
     max_replies_per_hour: int = 20
+    # Сергей ответил сам — столько часов Claude молчит в этом чате. Сутки оказались много: тред Claude
+    # пишет с того же аккаунта, и на ответ собеседника через 8 часов не отвечал никто (23.12).
+    takeover_hours: float = 1.0
     token_key: str = ""
     fire_configured: bool = True
 
@@ -268,8 +271,9 @@ class Core:
             return
         # Собеседник писал за последние сутки, и Сергей ответил сам: Claude в этот чат не лезет.
         # Первое сообщение Сергея (отклик незнакомому) паузу не включает: на ответ HR отвечает Claude.
-        if self.store.get(f"last_in:{chat}"):
-            self.store.put(f"takeover:{chat}", int(self.clock()), TAKEOVER_TTL)
+        ttl = int(self.cfg.takeover_hours * 3600)
+        if ttl > 0 and self.store.get(f"last_in:{chat}"):  # 0 часов — без паузы
+            self.store.put(f"takeover:{chat}", int(self.clock()), ttl)
             self._cancel(chat)
             log.info("owner took over chat=%s", chat)
 
