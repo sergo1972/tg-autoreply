@@ -95,13 +95,14 @@ class Config:
     max_wait: float = 60.0
     history_limit: int = 12
     reply_to_contacts: bool = False
-    max_replies_per_chat_day: int = 5
-    max_replies_per_hour: int = 20
+    max_replies_per_chat_day: int = 20
+    max_replies_per_hour: int = 100
     # Сергей ответил сам — столько часов Claude молчит в этом чате. Сутки оказались много: тред Claude
     # пишет с того же аккаунта, и на ответ собеседника через 8 часов не отвечал никто (23.12).
     takeover_hours: float = 1.0
     token_key: str = ""
     fire_configured: bool = True
+    api_model: str = ""         # Claude через API; пусто — только задача Claude Code
 
 
 @dataclass
@@ -355,15 +356,45 @@ class Core:
     async def _fire_failed(self, res: FireResult, about: str) -> None:
         log.warning("fire failed: %s", res.status)
         if res.code in (400, 401, 403, 404):
+            why = ("не подходит ключ API, кончились кредиты или выключена задача «Ответ в Telegram»"
+                   if self.cfg.api_model else
+                   "задача «Ответ в Telegram» выключена или токен задачи сменился")
             key, text = "fire_config", (
-                f"Claude не принимает события: {res.status}. Похоже, задача «Ответ в Telegram» "
-                "выключена или токен задачи сменился. Напиши Claude в проекте. Сообщения "
-                "сохраняю и повторю, когда связь вернётся.")
+                f"Claude не принимает события: {res.status}. Похоже, {why}. Напиши Claude в проекте. "
+                "Сообщения сохраняю и повторю, когда связь вернётся.")
         else:
             key, text = "fire_temp", (
                 f"Claude сейчас не принял сообщение ({res.status}), повторю через 5 минут.")
         if self._should_notify(key, 30 * 60):
             await self.bot.send_owner(text + ("\n" + about if about else ""))
+
+    # ---------- Claude через API (agent.py) ----------
+
+    def fire_recovered(self) -> None:
+        for key in ("fire_config", "fire_temp", "api_fallback"):
+            self.notified.pop(key, None)
+
+    async def api_fallback_used(self, res: FireResult) -> None:
+        """API не сработал, событие ушло запасным путём: Сергею одна строка в сутки."""
+        if self._should_notify("api_fallback", 24 * 3600):
+            await self.bot.send_owner(
+                f"Claude API не сработал: {res.status}. Пока отвечаю через подписку. Если дело в кредитах "
+                "или ключе, проверь Claude Console.")
+
+    async def event_lost(self, text: str, claims: dict, res: FireResult) -> None:
+        """Не вышло ни через API, ни через задачу."""
+        if claims.get("k") == "t":  # /test и тег чата не повторяем: Сергей спросит снова
+            await self.bot.send_owner(f"Claude сейчас недоступен ({res.status}). Попробуй ещё раз позже.")
+            return
+        self.store.pending_add(text)
+        await self._fire_failed(res, "")
+
+    def _month(self) -> str:
+        return datetime.fromtimestamp(int(self.clock()), TZ).strftime("%Y-%m")
+
+    def add_api_cost(self, dollars: float) -> None:
+        key = "api_cost:" + self._month()
+        self.store.put(key, float(self.store.get(key, 0) or 0) + dollars, 62 * 24 * 3600)
 
     def _should_notify(self, key: str, every: float) -> bool:
         now = self.clock()
@@ -412,6 +443,15 @@ class Core:
     async def retry_pending(self) -> None:
         items = self.store.pending_all()
         if not items:
+            return
+        if getattr(self.fire, "single", False):
+            # API разбирает события по одному и в фоне: не вышло — само вернёт в очередь.
+            for pid, item in items[:5]:
+                res = await self.fire(item)
+                if not res.ok:
+                    await self._fire_failed(res, "")
+                    return
+                self.store.pending_drop([pid])
             return
         text = "Повтор: эти события из Telegram не дошли до Claude сразу. Разбери каждое как обычно."
         used: list[int] = []
@@ -729,6 +769,9 @@ class Core:
             "Пауза: Claude не отвечает." if self.store.get("paused") else "Автоответы включены.",
             "Связь с Claude настроена." if self.cfg.fire_configured
             else "Связь с Claude не настроена: нет адреса или токена задачи.",
+            *([f"Claude через API: {self.cfg.api_model}, за месяц примерно "
+               f"${float(self.store.get('api_cost:' + self._month(), 0) or 0):.2f}. Запасной путь — подписка."]
+              if self.cfg.api_model else []),
             f"За сутки: входящих {self.store.count('in', day)}, событий Claude {self.store.count('fire', day)}, "
             f"автоответов {self.store.count('reply', day)}, скам {self.store.count('scam', day)}.",
             f"Ждут повтора: {pend}." if pend else "Очередь повтора пустая.",
