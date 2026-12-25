@@ -2,8 +2,8 @@
 
 An always-on Telegram auto-responder for a job seeker's personal inbox.
 It reads private messages from strangers, filters recruitment scams with a weighted rule engine,
-and hands genuine messages to an AI agent ([Claude Code routines](https://code.claude.com/docs/en/routines)),
-which writes the reply. Every reply is clearly marked as automatic.
+and hands genuine messages to Claude (the [Claude API](https://platform.claude.com/docs), with a
+[Claude Code routine](https://code.claude.com/docs/en/routines) as the fallback), which writes the reply. Every reply is clearly marked as automatic.
 
 Runs on a small Ubuntu VPS under systemd: no Docker, no database server, no desktop machine required.
 
@@ -18,7 +18,7 @@ sequenceDiagram
     participant S as Stranger
     participant T as Telethon userbot (VPS)
     participant F as Scam filter
-    participant C as Claude routine
+    participant C as Claude (API or routine)
     participant O as Owner (Telegram bot)
 
     S->>T: private message
@@ -28,10 +28,10 @@ sequenceDiagram
     else
         T->>T: debounce 20 s (people write in bursts)
         T->>C: fire event: chat history + signed reply token
-        C->>T: POST /reply {token, text}
+        C->>T: reply tool, or POST /reply {token, text}
         T->>T: checks: token, newer message, content block, rate limits
         T->>S: "Автоответ (…не на связи)" + reply
-        C-->>O: POST /notify for calls, money, anything unclear
+        C-->>O: notify for calls, money, anything unclear
     end
 ```
 
@@ -43,7 +43,7 @@ sequenceDiagram
 - **Agent boundary.** The agent never talks to Telegram directly. It gets an HMAC-signed token
   bound to one chat and one message (24 h) and can only call `/reply`, `/notify` or `/flag`.
   The server rejects replies containing phone or card numbers, replies to an outdated message
-  (`409 newer_message`), and anything over the limits (5 replies per chat per day, 20 per hour).
+  (`409 newer_message`), and anything over the limits (20 replies per chat per day, 100 per hour).
 - **No talking to bots.** Messages from bots are ignored. Templates that send you to a bot
   ("pick a time in @our_hr_bot") and automatic business greetings still reach the agent, but with a
   token that cannot reply: it can only notify the owner or flag a scam.
@@ -54,12 +54,18 @@ sequenceDiagram
   after his last message (`TAKEOVER_HOURS`).
   Owner commands in the bot: `/status`, `/pause`, `/resume`, `/test`, `/again <chat> <note>`
   (ask the agent to add to its last reply), `/unscam`, `/ignore`, `/unignore`.
+- **Two ways to reach Claude.** With an API key and an instructions file on the server, `agent.py`
+  calls the Messages API with three tools (`reply`, `notify`, `flag_scam`) that go through the same
+  server checks as the HTTP endpoints, plus web search. The model never sees the token. If the API
+  fails (no credits, network, refusal) or the run cap is reached (20 per hour, 100 per day), the event
+  goes to the Claude Code routine. Without a key everything goes to the routine. `/status` shows the
+  model and an approximate monthly cost.
 - **Resilience.** Events that fail to reach the agent are queued in SQLite and retried.
 
 ## Stack
 
 Python 3.10+ · [Telethon](https://docs.telethon.dev/) (MTProto userbot) · aiohttp · SQLite ·
-Telegram Bot API · Claude Code routines API · systemd (credentials, sandboxing, timers) ·
+Telegram Bot API · Anthropic Python SDK · Claude Code routines API · systemd (credentials, sandboxing, timers) ·
 Caddy (automatic HTTPS).
 
 ## Repository layout
@@ -67,6 +73,7 @@ Caddy (automatic HTTPS).
 | Path | What |
 |---|---|
 | `tg_autoreply/core.py` | All logic, free of Telegram and HTTP: debounce, tokens, limits, commands |
+| `tg_autoreply/agent.py` | Claude over the API: tools, limits, cost, fallback to the routine |
 | `tg_autoreply/rules.py` | Scam signals and weights, outgoing content blocklist |
 | `tg_autoreply/__main__.py` | Wiring: Telethon client, bot long polling, HTTP API on 127.0.0.1:8787 |
 | `tg_autoreply/store.py` | SQLite key-value store with TTLs, event counters, retry queue |
@@ -92,10 +99,20 @@ The installer targets Ubuntu and follows a few rules:
 
 - code in `/srv/tg-autoreply/releases/<timestamp>` with an atomic `current` symlink;
 - a dedicated `nologin` system user; the Python venv is owned by a different user;
-- secrets (Telegram API keys, bot token, routine token) live in `/etc/credstore`, root-only,
+- secrets (Telegram API keys, bot token, routine token, Claude API key, private agent instructions) live in `/etc/credstore`, root-only,
   and reach the process via systemd `LoadCredential=`, never through environment or git;
 - the unit is sandboxed (`ProtectSystem=strict`, `PrivateTmp`, restricted address families, memory cap);
 - Caddy exposes only `/reply`, `/notify`, `/flag`, `/health` over HTTPS.
+
+### Claude API
+
+```
+sudo tg-autoreply-setup secrets anthropic_key   # key from the Claude Console, hidden input
+sudo tg-autoreply-setup prompt instructions.md  # private instructions, not kept in this repository
+```
+
+The API is used only when both are set. Optional settings in `/etc/tg-autoreply/config.env`:
+`CLAUDE_MODEL`, `CLAUDE_EFFORT`, `MAX_API_RUNS_PER_HOUR`, `MAX_API_RUNS_PER_DAY`.
 
 ### Self-update
 

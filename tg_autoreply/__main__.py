@@ -17,6 +17,7 @@ import aiohttp
 from aiohttp import web
 from telethon import TelegramClient, errors, events, functions, types
 
+from .agent import ApiAgent
 from .creds import secret
 from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, commands_in, short, to_html
 from .store import Store
@@ -252,6 +253,22 @@ class Firer:
             return FireResult(False, "сеть: " + type(e).__name__)
 
 
+def make_agent(fallback: Firer) -> ApiAgent | None:
+    """Claude через API; None — нет ключа или инструкций, работаем через задачу Claude Code."""
+    key = secret("anthropic_key", required=False)
+    instructions = secret("agent_prompt", required=False)
+    if not key or not instructions:
+        if key or instructions:
+            log.warning("Claude API выключен: нет " + ("инструкций (agent_prompt)" if key else "ключа (anthropic_key)"))
+        return None
+    from anthropic import AsyncAnthropic
+    return ApiAgent(AsyncAnthropic(api_key=key, timeout=120.0), instructions, fallback,
+                    model=os.environ.get("CLAUDE_MODEL") or "claude-sonnet-5-6",
+                    effort=os.environ.get("CLAUDE_EFFORT") or "medium",
+                    max_per_hour=int(os.environ.get("MAX_API_RUNS_PER_HOUR", "20")),
+                    max_per_day=int(os.environ.get("MAX_API_RUNS_PER_DAY", "100")))
+
+
 async def json_body(request: web.Request) -> dict:
     try:
         data = await request.json()
@@ -321,18 +338,23 @@ async def main() -> int:
         max_wait=float(os.environ.get("MAX_WAIT_SEC", "60")),
         history_limit=int(os.environ.get("HISTORY_LIMIT", "12")),
         reply_to_contacts=os.environ.get("REPLY_TO_CONTACTS", "0") == "1",
-        max_replies_per_chat_day=int(os.environ.get("MAX_REPLIES_PER_CHAT_DAY", "5")),
-        max_replies_per_hour=int(os.environ.get("MAX_REPLIES_PER_HOUR", "20")),
+        max_replies_per_chat_day=int(os.environ.get("MAX_REPLIES_PER_CHAT_DAY", "20")),
+        max_replies_per_hour=int(os.environ.get("MAX_REPLIES_PER_HOUR", "100")),
         takeover_hours=float(os.environ.get("TAKEOVER_HOURS", "1")),
         token_key=token_key,
         fire_configured=bool(fire_url and fire_token),
     )
+    session = aiohttp.ClientSession()
+    firer = Firer(session, fire_url, fire_token)
+    agent = make_agent(firer)
+    if agent:
+        cfg.fire_configured = True
+        cfg.api_model = agent.model
 
     client = TelegramClient(os.path.join(state_dir, "telegram"), api_id, api_hash,
                             device_model=os.environ.get("DEVICE_MODEL", "vps-riga (автоответы)"),
                             system_version="Linux", app_version="tg-autoreply 1.0",
                             lang_code="ru", system_lang_code="ru")
-    session = aiohttp.ClientSession()
     store = Store(os.path.join(state_dir, "state.db"))
     await client.connect()
     if not await client.is_user_authorized():
@@ -352,7 +374,9 @@ async def main() -> int:
         store.put("paused", 1)
     store.put("initialized", 1)
     bot = Bot(session, bot_token, me.id)
-    core = Core(cfg, store, TelethonTg(client), bot, Firer(session, fire_url, fire_token), owner_id=me.id)
+    core = Core(cfg, store, TelethonTg(client), bot, agent or firer, owner_id=me.id)
+    if agent:
+        agent.core = core
 
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
     async def on_new(event):
@@ -431,6 +455,9 @@ async def main() -> int:
             code = 1
     for t in tasks:
         t.cancel()
+    if agent:
+        await agent.drain()
+        await agent.client.close()
     await runner.cleanup()
     await client.disconnect()
     await session.close()
