@@ -2,7 +2,7 @@
 # Код: /srv/tg-autoreply/current, секреты: /etc/credstore/tg-autoreply.*,
 # настройки: /etc/tg-autoreply/config.env, состояние: /var/lib/tg-autoreply.
 [Unit]
-Description=Telegram autoreplies (Telethon userbot + Claude routine)
+Description=Telegram autoreplies (Telethon userbot + Claude)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=600
@@ -21,6 +21,12 @@ LoadCredential=api_hash:/etc/credstore/tg-autoreply.api_hash
 LoadCredential=bot_token:/etc/credstore/tg-autoreply.bot_token
 LoadCredential=fire_token:/etc/credstore/tg-autoreply.fire_token
 LoadCredential=token_key:/etc/credstore/tg-autoreply.token_key
+# Claude API: необязательно. SetCredential — значение по умолчанию, без него служба
+# не запустилась бы, пока этих файлов нет.
+LoadCredential=anthropic_key:/etc/credstore/tg-autoreply.anthropic_key
+SetCredential=anthropic_key:none
+LoadCredential=agent_prompt:/etc/credstore/tg-autoreply.agent_prompt
+SetCredential=agent_prompt:none
 StateDirectory=tg-autoreply
 StateDirectoryMode=0700
 UMask=0077

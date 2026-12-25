@@ -3,6 +3,8 @@
 #
 #   sudo tg-autoreply-setup secrets             спросить секреты, которых ещё нет
 #   sudo tg-autoreply-setup secrets fire_token  заменить один секрет (например, новый токен задачи Claude)
+#   sudo tg-autoreply-setup secrets anthropic_key  ключ Claude API
+#   sudo tg-autoreply-setup prompt файл.md      инструкции для Claude API (без них API выключен)
 #   sudo tg-autoreply-setup login               войти в Telegram (если вход уже есть — просто проверит)
 #   sudo tg-autoreply-setup status              что настроено: только «есть / нет», без значений
 #
@@ -15,7 +17,7 @@ CRED=/etc/credstore
 STATE=/var/lib/$APP
 SRC_DEPLOY="${SRC_DEPLOY:-/srv/$APP/current/deploy}"
 BASE=/srv/$APP
-NAMES=(api_id api_hash bot_token fire_token)
+NAMES=(api_id api_hash bot_token fire_token anthropic_key)
 
 [ "$(id -u)" -eq 0 ] || { echo "Запускай через sudo: sudo $0 ${*:-}" >&2; exit 1; }
 
@@ -37,6 +39,7 @@ hint() {
     api_hash)   echo "api_hash оттуда же (32 символа)";;
     bot_token)  echo "токен бота @KIllerScamerRubot: чат с @BotFather, сообщение после создания бота («Use this token to access the HTTP API»)";;
     fire_token) echo "токен задачи Claude: claude.ai/code/routines → «Ответ в Telegram (сервер)» → Add another trigger → API → Generate token (показывается один раз; Enter — пропустить)";;
+    anthropic_key) echo "ключ Claude API: platform.claude.com → организация с кредитами → API keys → Create key (показывается один раз; Enter — пропустить)";;
   esac
 }
 
@@ -45,7 +48,7 @@ valid() {
     api_id)     [[ $2 =~ ^[0-9]{4,12}$ ]];;
     api_hash)   [[ $2 =~ ^[0-9a-f]{32}$ ]];;
     bot_token)  [[ $2 =~ ^[0-9]{6,12}:[A-Za-z0-9_-]{30,}$ ]];;
-    fire_token) [[ $2 =~ ^sk-ant-[A-Za-z0-9_-]{20,}$ ]];;
+    fire_token|anthropic_key) [[ $2 =~ ^sk-ant-[A-Za-z0-9_-]{20,}$ ]];;
     *) return 1;;
   esac
 }
@@ -65,6 +68,17 @@ check_bot() {  # токен идёт в curl через stdin, а не в ком
   return 0
 }
 
+check_key() {  # список моделей бесплатный; ключ идёт через stdin
+  local code
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "$1" | curl -sS -m 15 -o /dev/null -w '%{http_code}' \
+    -H 'anthropic-version: 2023-06-01' -K - https://api.anthropic.com/v1/models 2>/dev/null || true)
+  case $code in
+    200) echo "  Claude API принял ключ."; return 0;;
+    401|403) echo "  Claude API не принял ключ (код $code). Скопируй его ещё раз."; return 1;;
+    *) echo "  Не смог проверить ключ (код ${code:-нет}) — сохраняю как есть."; return 0;;
+  esac
+}
+
 ask() {  # имя
   local v
   while true; do
@@ -76,11 +90,19 @@ ask() {  # имя
       echo "  пропустил: пока токена нет, сообщения до Claude не дойдут (задать потом: sudo tg-autoreply-setup secrets fire_token)"
       return
     fi
+    if [ -z "$v" ] && [ "$1" = anthropic_key ]; then
+      write_secret anthropic_key none
+      echo "  пропустил: Claude отвечает через задачу Claude Code"
+      return
+    fi
     if ! valid "$1" "$v"; then
       echo "  не похоже на $1. Вставь значение целиком ещё раз."
       continue
     fi
     if [ "$1" = bot_token ] && ! check_bot "$v"; then
+      continue
+    fi
+    if [ "$1" = anthropic_key ] && ! check_key "$v"; then
       continue
     fi
     write_secret "$1" "$v"
@@ -118,6 +140,20 @@ cmd_secrets() {
   fi
 }
 
+cmd_prompt() {
+  local f="${1:-}"
+  [ -n "$f" ] && [ -s "$f" ] || { echo "Укажи непустой файл: sudo tg-autoreply-setup prompt инструкции.md" >&2; exit 1; }
+  [ "$(stat -Lc %s "$f")" -le 200000 ] || { echo "Файл больше 200 КБ, это не похоже на инструкции" >&2; exit 1; }
+  install -d -o root -g root -m 700 "$CRED"
+  write_secret agent_prompt "$(cat -- "$f")"
+  echo "Инструкции сохранил ($(wc -m < "$f") знаков)."
+  have anthropic_key || echo "Ключа API ещё нет: sudo tg-autoreply-setup secrets anthropic_key"
+  if systemctl is-active -q "$APP"; then
+    systemctl restart "$APP"
+    echo "Перезапустил $APP."
+  fi
+}
+
 cmd_login() {
   local n was_active=""
   for n in api_id api_hash; do
@@ -150,7 +186,7 @@ cmd_login() {
 cmd_status() {
   local n
   echo "Секреты (только наличие):"
-  for n in "${NAMES[@]}" token_key; do
+  for n in "${NAMES[@]}" token_key agent_prompt; do
     if ! have "$n"; then
       echo "  $n: НЕТ"
     elif grep -qx none "$(file "$n")"; then
@@ -189,8 +225,9 @@ cmd_autoupdate() {
 
 case "${1:-}" in
   secrets) shift; cmd_secrets "$@";;
+  prompt)  shift; cmd_prompt "$@";;
   login)   cmd_login;;
   status)  cmd_status;;
   autoupdate) shift; cmd_autoupdate "$@";;
-  *) sed -n '2,10p' "$0"; exit 1;;
+  *) sed -n '2,12p' "$0"; exit 1;;
 esac
