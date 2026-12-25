@@ -8,10 +8,12 @@ import os
 import re
 import sys
 import tempfile
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from tg_autoreply import rules  # noqa: E402
+from tg_autoreply.agent import ApiAgent  # noqa: E402
 from tg_autoreply.core import (MARKER, Config, Core, FireResult, HistItem, InMsg, Peer,  # noqa: E402
                                TgSendError)
 from tg_autoreply.store import Store  # noqa: E402
@@ -536,6 +538,169 @@ async def t_chat_status():
     print("O ok (сводка по тегу)")
 
 
+# ---------- Claude через API: поддельный клиент вместо SDK ----------
+
+def block(**kw):
+    return SimpleNamespace(**kw)
+
+
+def answer(*blocks, stop=None):
+    stop = stop or ("tool_use" if any(b.type == "tool_use" for b in blocks) else "end_turn")
+    return SimpleNamespace(content=list(blocks), stop_reason=stop, usage=SimpleNamespace(
+        input_tokens=1000, output_tokens=100, cache_creation_input_tokens=0, cache_read_input_tokens=0,
+        server_tool_use=SimpleNamespace(web_search_requests=1)))
+
+
+def use(name, n=1, **args):
+    return block(type="tool_use", id=f"tu_{n}", name=name, input=args)
+
+
+class FakeClaude:
+    """Отдаёт заготовленные ответы; исключение в списке — бросает."""
+    def __init__(self, *script):
+        self.script, self.requests = list(script), []
+        self.messages = self
+
+    async def create(self, **kw):
+        self.requests.append({**kw, "messages": list(kw["messages"])})
+        r = self.script.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        if callable(r):
+            return await r()
+        return r
+
+
+class ApiErr(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.status_code, self.message = code, message
+
+
+def make_api(*script, **kw):
+    core, tg, bot, fire, clock = make()
+    claude = FakeClaude(*script)
+    agent = ApiAgent(claude, "Сергей ищет работу.", fire, **kw)
+    agent.core, core.fire = core, agent
+    return core, tg, bot, fire, clock, claude, agent
+
+
+async def api_incoming(core, tg, clock, chat=555, mid=1, body="Добрый день! Вакансия ещё интересна?"):
+    tg.add(chat, mid, int(clock()), False, body)
+    await core.on_incoming(InMsg(chat, mid, int(clock()), Peer(chat, "Анна", username="anna_hr"), body))
+    await asyncio.sleep(0.05)
+
+
+async def settle(agent):
+    while agent.tasks:
+        await asyncio.gather(*list(agent.tasks), return_exceptions=True)
+
+
+async def t_api_agent():
+    done = answer(block(type="text", text="готово"))
+    # обычный ответ: ушёл собеседнику, задача Claude Code не тронута, токена в запросе нет
+    core, tg, bot, fire, clock, claude, agent = make_api(answer(use("reply", text="Да, интересна.")), done)
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert tg.sent == [(555, MARKER + "\n\nДа, интересна.")] and fire.texts == [], (tg.sent, fire.texts)
+    q = claude.requests[0]
+    assert "подставит сервер" in q["messages"][0]["content"] and "Вакансия ещё" in q["messages"][0]["content"]
+    assert core.make_token(555, 1) not in str(q) and "Сергей ищет работу." in q["system"][0]["text"]
+    assert [t["name"] for t in q["tools"]] == ["reply", "notify", "flag_scam", "web_search"]
+    assert claude.requests[1]["messages"][-1]["content"][0]["is_error"] is False
+    # 2 запроса: по 1000 входных ($2/М), 100 выходных ($10/М) и одному поиску ($0,01)
+    assert abs(core.store.get("api_cost:" + core._month()) - 0.026) < 1e-9
+    core.cfg.api_model = agent.model
+    assert "Claude через API: claude-sonnet-5-6, за месяц примерно $0.03" in core.status_text()
+
+    # запрещённое содержание: Claude видит ошибку и переписывает
+    core, tg, bot, fire, clock, claude, agent = make_api(
+        answer(use("reply", text="Мой номер +7 912 345-67-89")), answer(use("reply", text="Напишите сюда.")), done)
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    r = claude.requests[1]["messages"][-1]["content"][0]
+    assert r["is_error"] and "blocked_content" in r["content"] and len(tg.sent) == 1, r
+
+    # приглашение в бота: инструмента reply нет, а вызванный всё равно не проходит
+    core, tg, bot, fire, clock, claude, agent = make_api(answer(use("reply", text="Ок")), done)
+    await api_incoming(core, tg, clock, body="Выберите время в @our_hr_bot")
+    await settle(agent)
+    assert "reply" not in [t["name"] for t in claude.requests[0]["tools"]] and tg.sent == []
+    assert "tool_not_allowed" in claude.requests[1]["messages"][-1]["content"][0]["content"]
+
+    # кончились кредиты: событие уходит в задачу целиком, Сергею одна строка в сутки
+    low = ApiErr(400, "Your credit balance is too low")
+    core, tg, bot, fire, clock, claude, agent = make_api(low, low)
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert len(fire.texts) == 1 and core.make_token(555, 1) in fire.texts[0]
+    assert "credit balance" in bot.msgs[-1] and "через подписку" in bot.msgs[-1], bot.msgs
+    await api_incoming(core, tg, clock, mid=2)
+    await settle(agent)
+    assert len(fire.texts) == 2 and len(bot.msgs) == 1 and core.store.pending_count() == 0
+
+    # нет ни API, ни задачи: очередь повтора; потом API ожил — событие разобрано
+    core, tg, bot, fire, clock, claude, agent = make_api(low, answer(use("reply", text="Здравствуйте!")), done)
+    fire.status = 429
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert core.store.pending_count() == 1 and tg.sent == []
+    await core.retry_pending()
+    await settle(agent)
+    assert core.store.pending_count() == 0 and len(tg.sent) == 1
+
+    # ответ уже ушёл, потом сбой: повторять нельзя
+    core, tg, bot, fire, clock, claude, agent = make_api(answer(use("reply", text="Да")), ApiErr(500, "boom"))
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert len(tg.sent) == 1 and fire.texts == [] and core.store.pending_count() == 0
+
+    # отказ модели и бесконечные вызовы: запасной путь
+    core, tg, bot, fire, clock, claude, agent = make_api(answer(stop="refusal"))
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert len(fire.texts) == 1
+    core, tg, bot, fire, clock, claude, agent = make_api(*[answer(use("reply", text="")) for _ in range(8)])
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert len(fire.texts) == 1 and len(claude.requests) == 8
+
+    # поиск поставил ход на паузу: продолжаем без нового сообщения
+    core, tg, bot, fire, clock, claude, agent = make_api(
+        answer(block(type="server_tool_use", id="s1"), stop="pause_turn"), answer(use("notify", text="Проверил")), done)
+    await api_incoming(core, tg, clock)
+    await settle(agent)
+    assert claude.requests[1]["messages"][-1]["role"] == "assistant" and "Проверил" in bot.msgs[-1]
+
+    # тег чата: Claude ответил просто текстом — Сергей всё равно получает вывод
+    core, tg, bot, fire, clock, claude, agent = make_api(answer(block(type="text", text="Анна: не похоже на скам")))
+    tg.users["anna_hr"] = Peer(555, "Анна", username="anna_hr")
+    tg.add(555, 1, int(clock()), False, "Добрый день")
+    assert "читаю переписку" in await core.on_bot_command(OWNER, "@anna_hr")
+    await settle(agent)
+    assert bot.msgs == ["Анна: не похоже на скам"] and tg.sent == []
+    assert [t["name"] for t in claude.requests[0]["tools"]] == ["notify", "web_search"]
+
+    # лимит запусков: сверх него — задача
+    core, tg, bot, fire, clock, claude, agent = make_api(done, max_per_hour=1)
+    await api_incoming(core, tg, clock)
+    await api_incoming(core, tg, clock, chat=556)
+    await settle(agent)
+    assert len(claude.requests) == 1 and len(fire.texts) == 1
+
+    # перезапуск посреди разбора: событие не теряется
+    async def hang():
+        await asyncio.sleep(60)
+    core, tg, bot, fire, clock, claude, agent = make_api(hang)
+    await api_incoming(core, tg, clock)
+    await agent.drain(timeout=0.05)
+    assert core.store.pending_count() == 1 and fire.texts == []
+    clock.t += 25 * 3600  # токен истёк: выбрасываем, а не гоняем по кругу
+    await core.retry_pending()
+    assert core.store.pending_count() == 0 and len(claude.requests) == 1
+    print("P ok (Claude через API)")
+
+
 def t_html():
     from tg_autoreply.core import commands_in, to_html
     h = to_html("Скам <b>: a & b\nЕсли это ошибка, сними пометку:\n/unscam 8259002675\n/again 777 \n/status")
@@ -549,7 +714,7 @@ async def main():
     t_rules_parity()
     t_html()
     for t in (t_basic, t_newer_and_takeover, t_filters, t_fire_fail_and_retry, t_commands, t_tokens,
-              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again, t_bot_invite, t_chat_status):
+              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again, t_bot_invite, t_chat_status, t_api_agent):
         await t()
     print("ALL OK")
 
