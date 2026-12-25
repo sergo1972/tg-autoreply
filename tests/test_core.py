@@ -209,6 +209,11 @@ async def t_filters():
     await incoming(core, tg, 889, Peer(889, "S"), None, body=None)
     await incoming(core, tg, 890, Peer(890, "Друг", is_contact=True), "Привет, как дела?")
     assert fire.texts == [], fire.texts
+    # Друг с датой не в конце имени — личный; «откуда, вакансия, ДД.ММ» — рабочий, ему отвечаем
+    await incoming(core, tg, 891, Peer(891, "Егор 25.12 Сахалин", is_contact=True), "Привет")
+    assert fire.texts == [], fire.texts
+    await incoming(core, tg, 892, Peer(892, "Trackly, бот с ИИ-агентом, 25.12", is_contact=True), "Привет, вот ТЗ")
+    assert len(fire.texts) == 1 and "в контактах" in fire.texts[0]
     core2, tg2, bot2, fire2, _ = make(reply_to_contacts=True)
     await incoming(core2, tg2, 890, Peer(890, "Друг", is_contact=True), "Привет, как дела?")
     assert len(fire2.texts) == 1 and "в контактах" in fire2.texts[0]

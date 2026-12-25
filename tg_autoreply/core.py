@@ -114,10 +114,16 @@ class _Pending:
 
 # Приглашение в бота: t.me/xxx_bot, tg://resolve?domain=xxx_bot или @xxx_bot
 BOT_LINK = re.compile(r"(?:(?:t|telegram)\.me/|domain=|(?<![\w.])@)([a-z0-9_]{2,29}bot)(?![a-z0-9_])", re.I)
+# Рабочий контакт: «откуда, вакансия, ДД.ММ». Так записываются те, кому писали отклик, им отвечаем.
+WORK_CONTACT = re.compile(r",\s*\d{2}\.\d{2}\s*$")
 # Сергей прислал боту тег чата: @имя, t.me/имя
 CHAT_TAG = re.compile(r"(?:@|(?:https?://)?(?:t|telegram)\.me/)([a-z][a-z0-9_]{3,31})/?(?:\?\S*)?", re.I)
 
 COMMAND_LINE = re.compile(r"/[a-z]+ -?\d+(?: .*)?")
+
+
+def is_work_contact(p: Peer) -> bool:
+    return bool(WORK_CONTACT.search(f"{p.first_name} {p.last_name}".strip()))
 
 
 def to_html(text: str) -> str:
@@ -207,7 +213,7 @@ class Core:
         chat = m.chat_id
         if chat in SERVICE_IDS or m.peer.id in SERVICE_IDS or m.peer.is_bot:
             return
-        if m.peer.is_contact and not self.cfg.reply_to_contacts:
+        if m.peer.is_contact and not self.cfg.reply_to_contacts and not is_work_contact(m.peer):
             return
         if self.store.get(f"ignore:{chat}"):
             return
