@@ -120,6 +120,18 @@ WORK_CONTACT = re.compile(r",\s*\d{2}\.\d{2}\s*$")
 # Сергей прислал боту тег чата: @имя, t.me/имя
 CHAT_TAG = re.compile(r"(?:@|(?:https?://)?(?:t|telegram)\.me/)([a-z][a-z0-9_]{3,31})/?(?:\?\S*)?", re.I)
 
+# Команды Сергея: (имя, что дописать, описание). Отсюда и меню по «/», и справка бота.
+COMMANDS = (
+    ("status", "", "состояние; с тегом чата — скам или нет"),
+    ("pause", "", "пауза, Claude не отвечает"),
+    ("resume", "", "снять паузу"),
+    ("test", "", "проверить связь с Claude"),
+    ("again", "<чат> <что дописать>", "дописать ответ"),
+    ("unscam", "<чат>", "снять пометку скама"),
+    ("ignore", "<чат>", "Claude не отвечает в этом чате"),
+    ("unignore", "<чат>", "снова отвечать в этом чате"),
+)
+
 COMMAND_LINE = re.compile(r"/[a-z]+ -?\d+(?: .*)?")
 
 
@@ -135,6 +147,11 @@ def to_html(text: str) -> str:
         esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         out.append(f"<code>{esc.strip()}</code>" if COMMAND_LINE.fullmatch(line.strip()) else esc)
     return "\n".join(out)
+
+
+def bot_menu() -> list[dict]:
+    """Меню по «/» для setMyCommands. Без номера чата бот сам предложит чаты."""
+    return [{"command": name, "description": about[0].upper() + about[1:]} for name, _, about in COMMANDS]
 
 
 def commands_in(text: str) -> list[str]:
@@ -687,9 +704,9 @@ class Core:
         return ("Я передаю Claude новые сообщения из твоей лички (кроме контактов). Он отвечает с "
                 f"пометкой «{MARKER}», скаму и ботам не отвечает, а тебе пишет сюда.\n\n"
                 "Скам или нет: пришли тег чата, например @username или t.me/username, отвечу короткой сводкой.\n\n"
-                "Команды: /status — состояние, /pause — пауза, /resume — снять паузу, /test — проверить "
-                "связь с Claude, /unscam <чат> — снять пометку скама, /ignore <чат> — Claude не отвечает "
-                "в этом чате, /unignore <чат> — вернуть.")
+                "Команды:\n" + "\n".join(f"/{name}{' ' + args if args else ''} — {about}"
+                                         for name, args, about in COMMANDS)
+                + "\n\nБез номера чата команда пришлёт список подходящих чатов.")
 
     async def chat_status(self, username: str) -> str:
         """Ответ на тег чата: Claude читает переписку и присылает сводку, скам это или нет и почему."""
