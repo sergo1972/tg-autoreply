@@ -710,11 +710,28 @@ def t_html():
     print("M ok (команды блоком кода)")
 
 
+async def t_menu():
+    """Меню по «/» и справка знают каждую команду, которую бот понимает, и ни одной лишней."""
+    import inspect
+    from tg_autoreply.core import bot_menu
+    handled = set(re.findall(r'"/([a-z]+)"', inspect.getsource(Core.on_bot_command)))
+    menu = bot_menu()
+    names = [c["command"] for c in menu]
+    assert set(names) == handled and len(names) == len(handled), (names, handled)
+    # Ограничения Telegram: имя до 32 знаков, описание 1–256.
+    assert all(re.fullmatch(r"[a-z0-9_]{1,32}", c["command"]) and 1 <= len(c["description"]) <= 256 for c in menu)
+    core, tg, bot, fire, clock = make()
+    text = await core.on_bot_command(OWNER, "/help")
+    assert set(re.findall(r"^/([a-z]+)", text, re.M)) == handled, text
+    print("N ok (меню и справка):\n" + text + "\n")
+
+
 async def main():
     t_rules_parity()
     t_html()
     for t in (t_basic, t_newer_and_takeover, t_filters, t_fire_fail_and_retry, t_commands, t_tokens,
-              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again, t_bot_invite, t_chat_status, t_api_agent):
+              t_limits, t_debounce, t_scam, t_edit_and_pause, t_again, t_bot_invite, t_chat_status, t_api_agent,
+              t_menu):
         await t()
     print("ALL OK")
 
