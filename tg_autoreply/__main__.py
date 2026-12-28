@@ -19,7 +19,7 @@ from telethon import TelegramClient, errors, events, functions, types
 
 from .agent import ApiAgent
 from .creds import secret
-from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, commands_in, short, to_html
+from .core import Config, Core, FireResult, HistItem, InMsg, MARKER, Peer, TgSendError, bot_menu, commands_in, short, to_html
 from .store import Store
 
 log = logging.getLogger("tg-autoreply")
@@ -410,13 +410,7 @@ async def main() -> int:
     me_bot = await bot.call("getMe")
     bot.username = (me_bot.get("result") or {}).get("username")
     await bot.call("deleteWebhook", {"drop_pending_updates": False})
-    await bot.call("setMyCommands", {"commands": [
-        {"command": "status", "description": "Состояние автоответов; /status @имя — скам или нет"},
-        {"command": "pause", "description": "Пауза: Claude не отвечает"},
-        {"command": "resume", "description": "Снять паузу"},
-        {"command": "test", "description": "Проверить связь с Claude"},
-        {"command": "again", "description": "Дописать ответ: /again <чат> что дописать"},
-    ]})
+    await bot.call("setMyCommands", {"commands": bot_menu()})
     try:
         await client(functions.account.UpdateStatusRequest(offline=True))
     except Exception:
